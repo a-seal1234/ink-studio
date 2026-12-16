@@ -74,8 +74,26 @@ export async function initWasmEngine(
     }
     initialized = true;
     startTickLoop(m);
+    installDevTestHook(m);
   })();
   await initInFlight;
+}
+
+/**
+ * Dev-only test/diagnostic hook: exposes the LIVE wasm module's entry points on
+ * `window.__inkWasmDev` so on-page listeners (re-entrancy integration tests) and
+ * the tablet console (no-ADB debugging) can call into the initialized instance —
+ * a fresh `import()` of the pkg glue would create a second, uninitialized
+ * instance. Never installed in production builds.
+ */
+function installDevTestHook(m: InkWasmModule): void {
+  if ((import.meta as { env?: { DEV?: boolean } }).env?.DEV !== true) return;
+  if (typeof window === 'undefined') return;
+  (window as unknown as Record<string, unknown>).__inkWasmDev = {
+    dispatchCommand: (cmd: string, args: unknown) => m.dispatch_command(cmd, args),
+    pushPenSamplesF32: (buf: Float32Array) => m.push_pen_samples_f32(buf),
+    tick: () => m.tick(),
+  };
 }
 
 export function isWasmInitialized(): boolean {

@@ -14,3 +14,11 @@ mod inner;
 
 #[cfg(target_arch = "wasm32")]
 pub use inner::*;
+
+// Desktop test-only inclusion of the app slot module: `app.rs` itself is
+// wasm-agnostic (RefCell slot + re-entrancy guards), so its semantics are
+// unit-tested on the host target, where the wasm `EngineHandle` cannot be
+// constructed. Not part of any shipped artifact.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "app.rs"]
+mod app_reentrancy_test;

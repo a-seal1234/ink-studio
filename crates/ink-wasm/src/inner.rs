@@ -17,7 +17,7 @@ mod commands;
 #[path = "events.rs"]
 mod events;
 
-use app::{set_app, with_app, WasmApp};
+use app::{set_app, try_with_app, with_app, WasmApp};
 use ink_engine::types::WasmCanvas;
 use ink_engine::{EngineConfig, EngineHandle};
 use serde_json::{json, Value};
@@ -84,15 +84,29 @@ pub async fn init_app(
 }
 
 /// Drive one frame: engine step + event drain. Call from `requestAnimationFrame`.
+///
+/// Two-phase to stay re-entrancy safe: the app-slot borrow is held only while
+/// stepping and COLLECTING engine events (no JS calls in between), then dropped
+/// before events are dispatched to `window`. Synchronous JS listeners may
+/// therefore call back into wasm (`dispatch_command`, `push_*_samples`, even
+/// `tick`) without hitting "RefCell already borrowed" — the tablet stylus
+/// repro panicked exactly there. A re-entrant `tick` (slot still borrowed)
+/// skips the frame via `try_with_app` instead of panicking.
 #[wasm_bindgen]
 pub fn tick() -> bool {
-    with_app(|app| {
-        let stepped = app.handle.step();
-        let drained = events::drain(app);
-        app.frames += 1;
-        stepped || drained > 0
-    })
-    .unwrap_or(false)
+    let phase = try_with_app(|a| {
+        let stepped = a.handle.step();
+        let events = events::drain_events(a);
+        a.frames += 1;
+        (stepped, events)
+    });
+    let Some((stepped, events)) = phase else {
+        // Not initialized, or re-entrant call — skip this frame safely.
+        return false;
+    };
+    // Borrow is dropped: dispatch to JS listeners (they may re-enter wasm).
+    events::dispatch_events(&events);
+    stepped || !events.is_empty()
 }
 
 /// Dispatch one `native_engine_*` command with camelCase JSON args.

@@ -105,20 +105,41 @@ pub fn emit_ready(doc_id: &str) {
     emit("native-engine://ready", &json!({ "docId": doc_id }));
 }
 
-/// Drain every pending engine event into the DOM. Returns the number emitted.
-pub fn drain(app: &mut super::app::WasmApp) -> usize {
-    let mut count = 0;
+/// Drain every pending engine event into a Vec WITHOUT touching JS.
+///
+/// Collecting (rather than emitting inline) is what keeps the app-slot borrow
+/// free while JS listeners run: `inner::tick` drains under the borrow, drops
+/// it, and only then calls [`dispatch_events`]. Emitting from inside the
+/// borrow made synchronous `native-engine://*` listeners re-enter wasm
+/// (`dispatch_command` etc.) and panic with "RefCell already borrowed".
+pub fn drain_events(app: &mut super::app::WasmApp) -> Vec<EngineEvent> {
+    let mut out = Vec::new();
     loop {
         match app.handle.events().try_recv() {
-            Ok(evt) => {
-                dispatch_event(&evt);
-                count += 1;
-            }
+            Ok(evt) => out.push(evt),
             // Empty (nothing pending) or Disconnected (engine gone) — stop.
             Err(_) => break,
         }
     }
-    count
+    out
+}
+
+/// Dispatch collected events to `window` as `native-engine://*` CustomEvents.
+/// MUST be called with no app-slot borrow held (listeners re-enter wasm).
+pub fn dispatch_events(events: &[EngineEvent]) {
+    for evt in events {
+        dispatch_event(evt);
+    }
+}
+
+/// Drain every pending engine event into the DOM. Returns the number emitted.
+///
+/// Prefer [`drain_events`] + [`dispatch_events`] around a borrow boundary;
+/// this convenience variant is only safe outside any `with_app` borrow.
+pub fn drain(app: &mut super::app::WasmApp) -> usize {
+    let events = drain_events(app);
+    dispatch_events(&events);
+    events.len()
 }
 
 fn dispatch_event(evt: &EngineEvent) {
