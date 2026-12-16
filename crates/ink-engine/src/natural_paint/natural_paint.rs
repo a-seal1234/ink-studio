@@ -25,7 +25,9 @@ use crate::brush::{
 use crate::document::{Document, LayerNode};
 use crate::memory::{GpuTilePool, ScratchBackend};
 use crate::natural_paint::bristle_ribbon::GpuBristleCapsule;
-use crate::natural_paint::impasto::{CommittedNaturalPaintBatch, NaturalPaintTilePools};
+use crate::natural_paint::impasto::{
+    CommittedNaturalPaintBatch, NaturalPaintCommitBegin, NaturalPaintTilePools,
+};
 use crate::natural_paint::pigment::{
     DirtyBrushGpuBank, GpuBristleSlot, MAX_BRISTLES, PIGMENT_WGSL, SPATIAL_TIP_GRID,
     TOTAL_BRISTLE_SLOTS,
@@ -5339,6 +5341,50 @@ impl GpuNaturalPaintEngine {
         let layer_id = self.active_layer_id.clone();
         self.pools
             .commit_to_layer_pool(device, queue, tile_pool, &doc_id, &layer_id)
+    }
+
+    /// TASK-208 follow-up: begins a NaturalPaint pen-up commit.
+    ///
+    /// Native: same state reset as [`Self::commit_stroke`] + blocking commit. WASM
+    /// (wasm32): submits GPU work + non-blocking `map_async` readback and queues the
+    /// commit; [`Self::drain_natural_paint_commits`] completes it on later frames —
+    /// never blocking (the old `gpu_sync` wait panicked on wasm32).
+    pub fn commit_stroke_async(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tile_pool: &mut GpuTilePool,
+    ) -> Result<NaturalPaintCommitBegin, String> {
+        self.active = false;
+        self.active_has_impasto = false;
+        self.is_rerastering = false;
+        self.last_cmix_dab_pos = None;
+        self.pending_cmix_telemetry.clear();
+        self.pending_bristle_context = (0.0, CspTaperFactors::default());
+        self.dirty_bank.clear_reraster_snapshots();
+        let doc_id = self.active_doc_id.clone();
+        let layer_id = self.active_layer_id.clone();
+        self.pools
+            .begin_natural_paint_commit(device, queue, tile_pool, &doc_id, &layer_id)
+    }
+
+    /// WASM (TASK-208 follow-up): drains deferred NaturalPaint commits whose readback
+    /// resolved. Returns `(seq, result)` per completed commit, in submission order.
+    #[cfg(target_arch = "wasm32")]
+    pub fn drain_natural_paint_commits(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tile_pool: &mut GpuTilePool,
+    ) -> Vec<(u64, Result<CommittedNaturalPaintBatch, String>)> {
+        self.pools
+            .drain_natural_paint_commits(device, queue, tile_pool)
+    }
+
+    /// WASM (TASK-208 follow-up): true while deferred NaturalPaint commits await readback.
+    #[cfg(target_arch = "wasm32")]
+    pub fn wasm_np_commits_pending(&self) -> bool {
+        self.pools.wasm_np_commits_pending()
     }
 
     /// Returns `(color_array_view, coord_to_slot)` for live viewport overlay projection!

@@ -25,6 +25,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::{Arc, OnceLock};
+#[cfg(target_arch = "wasm32")]
+use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
 
 const NP_UNIFORM_STRIDE: u64 = 256;
 
@@ -270,6 +272,53 @@ pub struct CommittedNaturalPaintBatch {
     pub impasto_tiles: Vec<(TileCoord, Vec<u8>, u64)>,
 }
 
+/// WASM (TASK-208 follow-up): one submitted NaturalPaint commit chunk awaiting its
+/// non-blocking `map_async` readback — mirrors the sparse-stroke `PendingWasmChunk`:
+/// the callback flips an `AtomicBool` and records the result in a `Mutex`, so polling
+/// never consumes and a chunk stays queued until its maps resolve. Each chunk owns
+/// FRESH staging buffers, so consecutive commits never contend.
+#[cfg(target_arch = "wasm32")]
+struct AsyncCommitChunk {
+    sub_idx: wgpu::SubmissionIndex,
+    color_read_bytes: u64,
+    height_read_bytes: u64,
+    coords: Vec<TileCoord>,
+    color_versions: Vec<u64>,
+    height_versions: Vec<u64>,
+    dst_color_slots: Vec<u32>,
+    dst_height_slots: Vec<u32>,
+    color_staging: wgpu::Buffer,
+    height_staging: Option<wgpu::Buffer>,
+    ready_c: Arc<AtomicBool>,
+    result_c: Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>>,
+    ready_h: Option<Arc<AtomicBool>>,
+    result_h: Option<Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>>>,
+}
+
+/// WASM (TASK-208 follow-up): one in-flight NaturalPaint pen-up commit. Mirrors the
+/// sparse-stroke `PendingWasmChunk`/`WasmCommitGroup` bookkeeping: chunks are submitted
+/// as their readbacks resolve (one in flight at a time), and the whole commit completes
+/// once every chunk drained.
+#[cfg(target_arch = "wasm32")]
+struct PendingNaturalPaintCommit {
+    seq: u64,
+    in_flight: Vec<AsyncCommitChunk>,
+    remaining: std::collections::VecDeque<Vec<(TileCoord, u32)>>,
+    commit_impasto: bool,
+    doc_id: String,
+    layer_id: String,
+    color_tiles: Vec<(TileCoord, Vec<u8>, u64)>,
+    impasto_tiles: Vec<(TileCoord, Vec<u8>, u64)>,
+}
+
+/// Result of [`NaturalPaintTilePools::begin_natural_paint_commit`].
+pub enum NaturalPaintCommitBegin {
+    /// Commit completed synchronously (empty commit, or the native blocking path).
+    Immediate(CommittedNaturalPaintBatch),
+    /// Commit submitted; tiles arrive via `drain_natural_paint_commits` (wasm32 async).
+    Submitted(u64),
+}
+
 /// Lazy `Rgba16Float` `256×256` `Texture2DArray` pool used for ColorMixing opacity-capping & wet-edge.
 pub struct LazyRgba16fArray {
     pub tex: wgpu::Texture,
@@ -348,6 +397,10 @@ pub struct NaturalPaintTilePools {
     commit_height_staging: [Option<wgpu::Buffer>; 2],
     commit_height_staging_cap: usize,
     commit_rb_idx: usize,
+    /// WASM (TASK-208 follow-up): deferred NaturalPaint commits awaiting async readback.
+    #[cfg(target_arch = "wasm32")]
+    pending_np_commits: std::collections::VecDeque<PendingNaturalPaintCommit>,
+    np_commit_seq: u64,
 
     capacity: u32,
     pub atlas_gen: u64,
@@ -613,6 +666,9 @@ impl NaturalPaintTilePools {
             commit_height_staging: [None, None],
             commit_height_staging_cap: 0,
             commit_rb_idx: 0,
+            #[cfg(target_arch = "wasm32")]
+            pending_np_commits: std::collections::VecDeque::new(),
+            np_commit_seq: 0,
             capacity: cap,
             atlas_gen: 1,
             coord_to_slot: HashMap::new(),
@@ -2579,6 +2635,10 @@ impl NaturalPaintTilePools {
         device: &wgpu::Device,
         needed_tiles: usize,
         need_height: bool,
+        // Native double-buffered readback staging (`commit_*_staging[0..2]`). The wasm32
+        // async commit state machine passes `false`: it owns FRESH staging per chunk, so
+        // the reusable pair would be pure VRAM waste on memory-constrained tablets.
+        alloc_staging_pair: bool,
     ) {
         let needed_pack_batches = needed_tiles.div_ceil(NP_PACK_BATCH_TILES);
         if needed_pack_batches > self.pack_uniform_cap {
@@ -2597,7 +2657,7 @@ impl NaturalPaintTilePools {
             self.pack_uniform_gen = self.pack_uniform_gen.saturating_add(1);
         }
         if needed_tiles > self.commit_color_staging_cap
-            || self.commit_color_staging[0].is_none()
+            || (alloc_staging_pair && self.commit_color_staging[0].is_none())
             || self.commit_rgba8_storage.is_none()
         {
             let cap = needed_tiles.next_power_of_two().max(16);
@@ -2614,21 +2674,26 @@ impl NaturalPaintTilePools {
                 old.destroy();
             }
             self.commit_rgba8_storage_gen = self.commit_rgba8_storage_gen.saturating_add(1);
-            for i in 0..2 {
-                if let Some(old) = self.commit_color_staging[i].replace(device.create_buffer(
-                    &wgpu::BufferDescriptor {
-                        label: Some("ink-np-commit-rgba8-staging"),
-                        size: bytes,
-                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                        mapped_at_creation: false,
-                    },
-                )) {
-                    old.destroy();
+            if alloc_staging_pair {
+                for i in 0..2 {
+                    if let Some(old) = self.commit_color_staging[i].replace(device.create_buffer(
+                        &wgpu::BufferDescriptor {
+                            label: Some("ink-np-commit-rgba8-staging"),
+                            size: bytes,
+                            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                            mapped_at_creation: false,
+                        },
+                    )) {
+                        old.destroy();
+                    }
                 }
             }
+            // Tracks the RGBA8 storage capacity in both modes (async mode never allocates
+            // the reusable pair, but still grows the shared storage monotonically).
             self.commit_color_staging_cap = cap;
         }
-        if need_height
+        if alloc_staging_pair
+            && need_height
             && (needed_tiles > self.commit_height_staging_cap
                 || self.commit_height_staging[0].is_none())
         {
@@ -2686,54 +2751,10 @@ impl NaturalPaintTilePools {
             crate::gpu_sync::commit_chunk_tiles(device, pool_capacity, n, BYTES_32BIT);
 
         let max_req = n.min(chunk_size);
-        self.ensure_commit_staging_buffers(device, max_req, commit_impasto);
+        self.ensure_commit_staging_buffers(device, max_req, commit_impasto, true);
 
         let use_disp = self.use_cmix_display && self.cmix_display.is_some();
-        let pack_key = (
-            self.atlas_gen,
-            self.pack_uniform_gen,
-            self.commit_rgba8_storage_gen,
-            use_disp,
-        );
-        if self
-            .cached_pack_bg
-            .as_ref()
-            .map(|(k, _)| *k != pack_key)
-            .unwrap_or(true)
-        {
-            let src_view = if use_disp {
-                &self.cmix_display.as_ref().expect("cmix_display").array_view
-            } else {
-                &self.color_array_view
-            };
-            let storage = self
-                .commit_rgba8_storage
-                .as_ref()
-                .expect("commit_rgba8_storage allocated");
-            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("ink-np-pack-rgba8-bg"),
-                layout: &self.pack_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &self.pack_uniform_buf,
-                            offset: 0,
-                            size: NonZeroU64::new(NP_PACK_BATCH_BYTES),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(src_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: storage.as_entire_binding(),
-                    },
-                ],
-            });
-            self.cached_pack_bg = Some((pack_key, bg));
-        }
+        self.ensure_pack_bind_group(device, use_disp);
 
         struct InFlightCommitChunk {
             rb_idx: usize,
@@ -3128,6 +3149,637 @@ impl NaturalPaintTilePools {
             color_tiles,
             impasto_tiles,
         })
+    }
+
+    /// Ensures the cached RGBA8 pack bind group matches the current pool generations.
+    /// Shared by the synchronous native commit and the wasm32 async commit state machine.
+    fn ensure_pack_bind_group(&mut self, device: &wgpu::Device, use_disp: bool) {
+        let pack_key = (
+            self.atlas_gen,
+            self.pack_uniform_gen,
+            self.commit_rgba8_storage_gen,
+            use_disp,
+        );
+        if self
+            .cached_pack_bg
+            .as_ref()
+            .map(|(k, _)| *k != pack_key)
+            .unwrap_or(true)
+        {
+            let src_view = if use_disp {
+                &self.cmix_display.as_ref().expect("cmix_display").array_view
+            } else {
+                &self.color_array_view
+            };
+            let storage = self
+                .commit_rgba8_storage
+                .as_ref()
+                .expect("commit_rgba8_storage allocated");
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ink-np-pack-rgba8-bg"),
+                layout: &self.pack_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.pack_uniform_buf,
+                            offset: 0,
+                            size: NonZeroU64::new(NP_PACK_BATCH_BYTES),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(src_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: storage.as_entire_binding(),
+                    },
+                ],
+            });
+            self.cached_pack_bg = Some((pack_key, bg));
+        }
+    }
+
+    /// Begins a NaturalPaint pen-up commit.
+    ///
+    /// Native: identical to [`Self::commit_to_layer_pool`] (blocking pipelined readback).
+    /// WASM (wasm32, TASK-208 follow-up): submits the first chunk's GPU work plus
+    /// non-blocking `map_async` readback and queues the commit;
+    /// [`Self::drain_natural_paint_commits`] completes it on later frames. Never blocks —
+    /// the old `gpu_sync` wait panicked on wasm32 because `map_async` callbacks can only
+    /// fire between Rust executions, so the 2 s `recv_timeout` always expired and the
+    /// fail-fast guard fired.
+    pub fn begin_natural_paint_commit(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tile_pool: &mut GpuTilePool,
+        doc_id: &str,
+        layer_id: &str,
+    ) -> Result<NaturalPaintCommitBegin, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Ok(NaturalPaintCommitBegin::Immediate(
+                self.commit_to_layer_pool(device, queue, tile_pool, doc_id, layer_id)?,
+            ))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if self.coord_to_slot.is_empty() {
+                return Ok(NaturalPaintCommitBegin::Immediate(
+                    CommittedNaturalPaintBatch {
+                        color_tiles: Vec::new(),
+                        impasto_tiles: Vec::new(),
+                    },
+                ));
+            }
+            let mut coords_slots: Vec<(TileCoord, u32)> = self
+                .coord_to_slot
+                .iter()
+                .map(|(&c, &s)| (c, s))
+                .collect();
+            coords_slots.sort_by_key(|(c, _)| (c.ty, c.tx));
+            let n = coords_slots.len();
+            let commit_impasto = self.impasto_dirty;
+            // Snapshot BEFORE `reset_for_stroke` clears the cmix display flags — the pack
+            // source view must match what the synchronous commit would have used.
+            let use_disp = self.use_cmix_display && self.cmix_display.is_some();
+            let pool_capacity = if commit_impasto {
+                (tile_pool.capacity() as usize).min(tile_pool.impasto_capacity() as usize)
+            } else {
+                tile_pool.capacity() as usize
+            };
+            let chunk_size =
+                crate::gpu_sync::commit_chunk_tiles(device, pool_capacity, n, BYTES_32BIT);
+            // Snapshot stroke state, then reset: the next stroke's dabs accumulate a fresh
+            // `coord_to_slot` while this commit's readback is still in flight.
+            self.reset_for_stroke();
+            self.ensure_commit_staging_buffers(device, n.min(chunk_size), commit_impasto, false);
+            self.ensure_pack_bind_group(device, use_disp);
+            let mut remaining: std::collections::VecDeque<Vec<(TileCoord, u32)>> =
+                std::collections::VecDeque::new();
+            for chunk in coords_slots.chunks(chunk_size) {
+                remaining.push_back(chunk.to_vec());
+            }
+            self.np_commit_seq = self.np_commit_seq.saturating_add(1);
+            let seq = self.np_commit_seq;
+            let mut pending = PendingNaturalPaintCommit {
+                seq,
+                in_flight: Vec::new(),
+                remaining,
+                commit_impasto,
+                doc_id: doc_id.to_string(),
+                layer_id: layer_id.to_string(),
+                color_tiles: Vec::with_capacity(n),
+                impasto_tiles: Vec::new(),
+            };
+            self.submit_next_np_chunk(device, queue, tile_pool, &mut pending);
+            self.pending_np_commits.push_back(pending);
+            Ok(NaturalPaintCommitBegin::Submitted(seq))
+        }
+    }
+
+    /// WASM (TASK-208 follow-up): submits the next queued chunk of a pending NaturalPaint
+    /// commit with FRESH staging buffers + non-blocking `map_async` readback.
+    #[cfg(target_arch = "wasm32")]
+    fn submit_next_np_chunk(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tile_pool: &mut GpuTilePool,
+        pending: &mut PendingNaturalPaintCommit,
+    ) {
+        let Some(chunk) = pending.remaining.pop_front() else {
+            return;
+        };
+        let fl = self.submit_np_chunk_async(
+            device,
+            queue,
+            tile_pool,
+            &chunk,
+            pending.commit_impasto,
+            &pending.doc_id,
+            &pending.layer_id,
+        );
+        pending.in_flight.push(fl);
+    }
+
+    /// WASM (TASK-208 follow-up): submits one NaturalPaint commit chunk with fresh staging
+    /// + non-blocking `map_async` readback (TASK-207 `PendingWasmChunk` pattern). Mirrors
+    /// the synchronous submit logic by design — the native path keeps its double-buffered
+    /// `commit_*_staging[rb_idx]` flow untouched.
+    #[cfg(target_arch = "wasm32")]
+    fn submit_np_chunk_async(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tile_pool: &mut GpuTilePool,
+        chunk: &[(TileCoord, u32)],
+        commit_impasto: bool,
+        doc_id: &str,
+        layer_id: &str,
+    ) -> AsyncCommitChunk {
+        let cn = chunk.len();
+        let color_read_bytes = (cn * BYTES_32BIT) as u64;
+        let height_read_bytes = (cn * BYTES_R16F) as u64;
+
+        let mut coords = Vec::with_capacity(cn);
+        let mut color_versions = Vec::with_capacity(cn);
+        let mut height_versions = Vec::with_capacity(cn);
+        let mut dst_color_slots = Vec::with_capacity(cn);
+        let mut dst_height_slots = Vec::with_capacity(cn);
+
+        // Acquire & pin destination slots so committed tiles are IMMEDIATELY resident in GpuTilePool!
+        let doc_key = tile_pool.intern_doc(doc_id);
+        let layer_key = tile_pool.intern_layer(layer_id);
+        for &(coord, _) in chunk {
+            coords.push(coord);
+            let c_ver = allocate_tile_version();
+            let c_key = GpuTileKey {
+                doc_id: doc_key,
+                layer_id: layer_key,
+                lod: 0,
+                coord,
+            };
+            let c_slot = tile_pool.acquire_slot_growable(device, queue, c_key, c_ver);
+            tile_pool.pin_slot(c_slot);
+            dst_color_slots.push(c_slot);
+            color_versions.push(c_ver);
+
+            if commit_impasto {
+                let h_ver = allocate_tile_version();
+                let h_key = GpuTileKey {
+                    doc_id: doc_key,
+                    layer_id: layer_key,
+                    lod: 0,
+                    coord,
+                };
+                let h_slot =
+                    tile_pool.acquire_impasto_slot_growable(device, queue, h_key, h_ver);
+                tile_pool.pin_impasto_slot(h_slot);
+                dst_height_slots.push(h_slot);
+                height_versions.push(h_ver);
+            }
+        }
+
+        // Upload batched (16 tiles/dispatch) dynamic uniforms for GPU Bayer-dithered RGBA8 packing
+        let pack_elem_sz = std::mem::size_of::<NpPackUniforms>();
+        let inactive_pu = NpPackUniforms {
+            src_slot: -1,
+            out_tile_idx: 0,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let inactive_bytes = bytemuck::bytes_of(&inactive_pu);
+        let num_pack_batches = cn.div_ceil(NP_PACK_BATCH_TILES);
+        self.pack_uniform_staging.clear();
+        self.pack_uniform_staging
+            .resize(num_pack_batches * NP_PACK_BATCH_BYTES as usize, 0u8);
+        for (b_idx, p_chunk) in chunk.chunks(NP_PACK_BATCH_TILES).enumerate() {
+            let base = b_idx * NP_PACK_BATCH_BYTES as usize;
+            for (k, &(_coord, src_slot)) in p_chunk.iter().enumerate() {
+                let pu = NpPackUniforms {
+                    src_slot: src_slot as i32,
+                    out_tile_idx: (b_idx * NP_PACK_BATCH_TILES + k) as u32,
+                    _pad0: 0,
+                    _pad1: 0,
+                };
+                let off = base + k * pack_elem_sz;
+                self.pack_uniform_staging[off..off + pack_elem_sz]
+                    .copy_from_slice(bytemuck::bytes_of(&pu));
+            }
+            for k in p_chunk.len()..NP_PACK_BATCH_TILES {
+                let off = base + k * pack_elem_sz;
+                self.pack_uniform_staging[off..off + pack_elem_sz]
+                    .copy_from_slice(inactive_bytes);
+            }
+        }
+        queue.write_buffer(&self.pack_uniform_buf, 0, &self.pack_uniform_staging);
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ink-np-async-commit-enc"),
+        });
+
+        let pack_bg = &self.cached_pack_bg.as_ref().expect("pack_bg cached").1;
+        let rgba8_storage = self
+            .commit_rgba8_storage
+            .as_ref()
+            .expect("commit_rgba8_storage");
+
+        // Fresh staging per chunk (TASK-207 rule): consecutive commits never contend.
+        let color_staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-np-async-color-staging"),
+            size: color_read_bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let height_staging = if commit_impasto {
+            Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ink-np-async-height-staging"),
+                size: height_read_bytes,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }))
+        } else {
+            None
+        };
+
+        // 1. Single batched compute pass (16 tiles per dispatch, pure 2D) for GPU Bayer-dithered RGBA8 pack
+        {
+            let pack_pipe = self
+                .pack_pipe
+                .get_or_init(|| Self::compile_pack_pipe(device, &self.pack_bgl));
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("ink-np-async-pack-rgba8-batch-pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(pack_pipe);
+            for (b_idx, p_chunk) in chunk.chunks(NP_PACK_BATCH_TILES).enumerate() {
+                let dyn_off = (b_idx as u32) * (NP_PACK_BATCH_BYTES as u32);
+                let cols = p_chunk.len().min(4) as u32;
+                let rows = p_chunk.len().div_ceil(4) as u32;
+                cpass.set_bind_group(0, pack_bg, &[dyn_off]);
+                cpass.dispatch_workgroups(cols * 16, rows * 16, 1);
+            }
+        }
+
+        // 2. The `Rgba8Unorm` atlas gets exactly the dithered bytes the CPU tile gets
+        //    (immediately resident for the next frame, bit-identical after any eviction).
+        for (i, &dst_slot) in dst_color_slots.iter().enumerate().take(chunk.len()) {
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: rgba8_storage,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: (i * crate::memory::gpu_pool::ATLAS_SLOT_BYTES) as u64,
+                        bytes_per_row: Some(crate::memory::gpu_pool::ATLAS_ROW_BYTES),
+                        rows_per_image: Some(TILE_SIZE as u32),
+                    },
+                },
+                wgpu::TexelCopyTextureInfo {
+                    texture: tile_pool.atlas_texture(),
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: dst_slot,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::Extent3d {
+                    width: TILE_SIZE as u32,
+                    height: TILE_SIZE as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+
+        // 3. Single packed buffer copy into this chunk's fresh color staging
+        encoder.copy_buffer_to_buffer(
+            rgba8_storage,
+            0,
+            &color_staging,
+            0,
+            color_read_bytes,
+        );
+
+        // 4. Impasto heightfield: atlas copy + this chunk's fresh staging copy
+        if let Some(h_staging) = height_staging.as_ref() {
+            let imp_tex = tile_pool.ensure_impasto_atlas_texture(device);
+            for (i, &(_coord, src_slot)) in chunk.iter().enumerate() {
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.height_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: src_slot,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: imp_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: dst_height_slots[i],
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::Extent3d {
+                        width: TILE_SIZE as u32,
+                        height: TILE_SIZE as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.height_tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: src_slot,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: h_staging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: (i * BYTES_R16F) as u64,
+                            bytes_per_row: Some((TILE_SIZE * 2) as u32), // 512 (multiple of 256!)
+                            rows_per_image: Some(TILE_SIZE as u32),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: TILE_SIZE as u32,
+                        height: TILE_SIZE as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+
+        let sub_idx = queue.submit(Some(encoder.finish()));
+
+        // Kick off async mapping immediately (TASK-207 pattern): the callbacks flip flags
+        // and record results; polling in `drain_one_np_commit` never consumes them.
+        let ready_c = Arc::new(AtomicBool::new(false));
+        let result_c = Arc::new(Mutex::new(None));
+        let c_slice = color_staging.slice(0..color_read_bytes);
+        {
+            let (rc, rs) = (ready_c.clone(), result_c.clone());
+            c_slice.map_async(wgpu::MapMode::Read, move |res| {
+                *rs.lock().unwrap() = Some(res);
+                rc.store(true, Ordering::SeqCst);
+            });
+        }
+        let (ready_h, result_h) = if height_staging.is_some() {
+            let rh = Arc::new(AtomicBool::new(false));
+            let rres = Arc::new(Mutex::new(None));
+            let hs = height_staging.as_ref().expect("height staging allocated");
+            let h_slice = hs.slice(0..height_read_bytes);
+            {
+                let (rh2, rres2) = (rh.clone(), rres.clone());
+                h_slice.map_async(wgpu::MapMode::Read, move |res| {
+                    *rres2.lock().unwrap() = Some(res);
+                    rh2.store(true, Ordering::SeqCst);
+                });
+            }
+            (Some(rh), Some(rres))
+        } else {
+            (None, None)
+        };
+
+        AsyncCommitChunk {
+            sub_idx,
+            color_read_bytes,
+            height_read_bytes,
+            coords,
+            color_versions,
+            height_versions,
+            dst_color_slots,
+            dst_height_slots,
+            color_staging,
+            height_staging,
+            ready_c,
+            result_c,
+            ready_h,
+            result_h,
+        }
+    }
+
+    /// WASM (TASK-208 follow-up): drain deferred NaturalPaint commits whose `map_async`
+    /// readbacks have resolved. Returns `(seq, result)` for commits completed this call,
+    /// in submission order. Never blocks: unresolved chunks simply stay queued.
+    #[cfg(target_arch = "wasm32")]
+    pub fn drain_natural_paint_commits(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tile_pool: &mut GpuTilePool,
+    ) -> Vec<(u64, Result<CommittedNaturalPaintBatch, String>)> {
+        let mut completed = Vec::new();
+        let mut idx = 0;
+        while idx < self.pending_np_commits.len() {
+            // Take the commit out so `drain_one_np_commit` can borrow `self` mutably.
+            let Some(mut pending) = self.pending_np_commits.remove(idx) else {
+                idx += 1;
+                continue;
+            };
+            match self.drain_one_np_commit(device, queue, tile_pool, &mut pending) {
+                Some(done) => completed.push(done),
+                None => {
+                    self.pending_np_commits.insert(idx, pending);
+                    idx += 1;
+                }
+            }
+        }
+        completed
+    }
+
+    /// WASM (TASK-208 follow-up): advances one pending NaturalPaint commit. `Some` = the
+    /// commit completed (Ok batch / Err readback failure); `None` = still in flight.
+    #[cfg(target_arch = "wasm32")]
+    fn drain_one_np_commit(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tile_pool: &mut GpuTilePool,
+        pending: &mut PendingNaturalPaintCommit,
+    ) -> Option<(u64, Result<CommittedNaturalPaintBatch, String>)> {
+        loop {
+            // Peek the front chunk's map state. The flags are callback-set and polling
+            // never consumes them, so a chunk whose color resolved but height is still
+            // pending simply stays queued and gets re-checked next frame.
+            let (color_err, height_err) = {
+                let Some(fl) = pending.in_flight.first() else {
+                    break;
+                };
+                if !fl.ready_c.load(Ordering::Acquire) {
+                    break; // color map still in flight
+                }
+                let color_err = fl
+                    .result_c
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|r| r.as_ref().err())
+                    .map(|e| e.to_string());
+                let height_err = match (fl.ready_h.as_ref(), fl.result_h.as_ref()) {
+                    (Some(rh), Some(rres)) => {
+                        if !rh.load(Ordering::Acquire) {
+                            break; // height map still in flight
+                        }
+                        rres.lock()
+                            .unwrap()
+                            .as_ref()
+                            .and_then(|r| r.as_ref().err())
+                            .map(|e| e.to_string())
+                    }
+                    _ => None, // no height stream for this chunk
+                };
+                (color_err, height_err)
+            };
+            // Both maps resolved — take the chunk out and process it.
+            let mut fl = pending.in_flight.remove(0);
+            if let Some(detail) = color_err.or(height_err) {
+                // Mirror the native drain error cleanup.
+                if let Some(hs) = fl.height_staging.as_ref() {
+                    hs.unmap();
+                }
+                for &s in &fl.dst_color_slots {
+                    tile_pool.unpin_slot(s);
+                }
+                for &s in &fl.dst_height_slots {
+                    tile_pool.unpin_impasto_slot(s);
+                }
+                tile_pool.invalidate_layer(&pending.doc_id, &pending.layer_id);
+                return Some((
+                    pending.seq,
+                    Err(format!(
+                        "NaturalPaint commit readback failed (seq {}): {detail}",
+                        pending.seq
+                    )),
+                ));
+            }
+            if let Err(err) = self.read_async_chunk(
+                tile_pool,
+                &mut fl,
+                &mut pending.color_tiles,
+                &mut pending.impasto_tiles,
+            ) {
+                tile_pool.invalidate_layer(&pending.doc_id, &pending.layer_id);
+                return Some((pending.seq, Err(err)));
+            }
+        }
+        // All chunks drained?
+        if pending.in_flight.is_empty() && pending.remaining.is_empty() {
+            return Some((
+                pending.seq,
+                Ok(CommittedNaturalPaintBatch {
+                    color_tiles: std::mem::take(&mut pending.color_tiles),
+                    impasto_tiles: std::mem::take(&mut pending.impasto_tiles),
+                }),
+            ));
+        }
+        // Slot free → submit the next chunk.
+        if pending.in_flight.is_empty() && !pending.remaining.is_empty() {
+            self.submit_next_np_chunk(device, queue, tile_pool, pending);
+        }
+        None
+    }
+
+    /// WASM (TASK-208 follow-up): reads a fully-resolved async chunk's mapped staging into
+    /// CPU tiles (non-blocking — the maps already resolved; no `gpu_sync` wait).
+    #[cfg(target_arch = "wasm32")]
+    fn read_async_chunk(
+        &self,
+        tile_pool: &mut GpuTilePool,
+        fl: &mut AsyncCommitChunk,
+        color_tiles: &mut Vec<(TileCoord, Vec<u8>, u64)>,
+        impasto_tiles: &mut Vec<(TileCoord, Vec<u8>, u64)>,
+    ) -> Result<(), String> {
+        let unpin = |pool: &mut GpuTilePool| {
+            for &s in &fl.dst_color_slots {
+                pool.unpin_slot(s);
+            }
+            for &s in &fl.dst_height_slots {
+                pool.unpin_impasto_slot(s);
+            }
+        };
+        let c_mapped = match fl
+            .color_staging
+            .slice(0..fl.color_read_bytes)
+            .get_mapped_range()
+        {
+            Ok(m) => m,
+            Err(e) => {
+                fl.color_staging.unmap();
+                unpin(tile_pool);
+                return Err(format!("NaturalPaint color get_mapped_range failed: {e}"));
+            }
+        };
+        // Direct memcpy of GPU-packed Bayer-dithered RGBA8 (ZERO CPU f16 conversion!)
+        for (i, &coord) in fl.coords.iter().enumerate() {
+            let rgba8 = c_mapped[i * BYTES_32BIT..(i + 1) * BYTES_32BIT].to_vec();
+            color_tiles.push((coord, rgba8, fl.color_versions[i]));
+        }
+        drop(c_mapped);
+        fl.color_staging.unmap();
+        if fl.height_staging.is_some() {
+            let hs = fl
+                .height_staging
+                .as_ref()
+                .expect("async impasto chunk owns height staging");
+            let h_mapped = match hs
+                .slice(0..fl.height_read_bytes)
+                .get_mapped_range()
+            {
+                Ok(m) => m,
+                Err(e) => {
+                    hs.unmap();
+                    unpin(tile_pool);
+                    return Err(format!("NaturalPaint impasto get_mapped_range failed: {e}"));
+                }
+            };
+            for (i, &coord) in fl.coords.iter().enumerate() {
+                let raw_r16f = h_mapped[i * BYTES_R16F..(i + 1) * BYTES_R16F].to_vec();
+                impasto_tiles.push((coord, raw_r16f, fl.height_versions[i]));
+            }
+            drop(h_mapped);
+            hs.unmap();
+        }
+        unpin(tile_pool);
+        Ok(())
+    }
+
+    /// WASM (TASK-208 follow-up): true while deferred NaturalPaint commits await readback.
+    #[cfg(target_arch = "wasm32")]
+    pub fn wasm_np_commits_pending(&self) -> bool {
+        !self.pending_np_commits.is_empty()
     }
 }
 

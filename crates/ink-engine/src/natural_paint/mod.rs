@@ -20,7 +20,9 @@ pub mod pigment;
 pub mod ribbon;
 
 pub use bristle_ribbon::{BristleRibbonSimulator, GpuBristleCapsule};
-pub use impasto::{CommittedNaturalPaintBatch, NaturalPaintTilePools};
+pub use impasto::{
+    CommittedNaturalPaintBatch, NaturalPaintCommitBegin, NaturalPaintTilePools,
+};
 pub use natural_paint::GpuNaturalPaintEngine;
 pub use pigment::{
     composite_pigment_over_pixel, encode_pigment_over_white, linear_rgb_to_oklab, linear_to_srgb,

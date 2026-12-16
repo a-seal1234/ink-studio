@@ -23,7 +23,7 @@ use crate::document::{Document, ImpastoLayerLight, LayerNode};
 use crate::memory::{GpuTileKey, GpuTilePool, ScratchBackend};
 use crate::natural_paint::{
     collect_ribbon_touched_tiles, CommittedNaturalPaintBatch, GpuBristleCapsule,
-    GpuNaturalPaintEngine, GpuRibbonPipeline, RibbonVertex,
+    GpuNaturalPaintEngine, GpuRibbonPipeline, NaturalPaintCommitBegin, RibbonVertex,
 };
 use crate::tiles::{RectI32, SparseLayerGrid, TileCoord, TILE_SIZE};
 use bytemuck::{Pod, Zeroable};
@@ -2073,6 +2073,40 @@ impl GpuBrushEngine {
         self.active = false;
         self.tip_cache.clear_active_stroke_tips();
         res
+    }
+
+    /// TASK-208 follow-up: begins a NaturalPaint pen-up commit (native: blocking; wasm32:
+    /// async readback state machine — completed by [`Self::drain_natural_paint_commits`]).
+    pub fn commit_natural_paint_to_layer_async(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tile_pool: &mut GpuTilePool,
+    ) -> Result<NaturalPaintCommitBegin, String> {
+        let res = self
+            .natural_paint
+            .commit_stroke_async(device, queue, tile_pool);
+        self.active = false;
+        self.tip_cache.clear_active_stroke_tips();
+        res
+    }
+
+    /// WASM (TASK-208 follow-up): drains deferred NaturalPaint commits.
+    #[cfg(target_arch = "wasm32")]
+    pub fn drain_natural_paint_commits(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tile_pool: &mut GpuTilePool,
+    ) -> Vec<(u64, Result<CommittedNaturalPaintBatch, String>)> {
+        self.natural_paint
+            .drain_natural_paint_commits(device, queue, tile_pool)
+    }
+
+    /// WASM (TASK-208 follow-up): true while deferred NaturalPaint commits await readback.
+    #[cfg(target_arch = "wasm32")]
+    pub fn wasm_np_commits_pending(&self) -> bool {
+        self.natural_paint.wasm_np_commits_pending()
     }
 
     /// Cleans one preset's or all presets' persistent dirty GPU brush reservoirs (`autoClean: false`).

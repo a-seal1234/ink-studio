@@ -20,7 +20,8 @@ use crate::memory::{
     ViewportFrustum,
 };
 use crate::natural_paint::{
-    BristleRibbonSimulator, GpuBristleCapsule, RibbonMeshBuilder, RibbonVertex,
+    BristleRibbonSimulator, CommittedNaturalPaintBatch, GpuBristleCapsule,
+    NaturalPaintCommitBegin, RibbonMeshBuilder, RibbonVertex,
 };
 use crate::ring::{create_input_rings, InputConsumers, InputProducers, WakeSignal};
 use crate::stroke::{
@@ -1157,6 +1158,27 @@ struct PendingWasmStrokeCommit {
     committed_pts: Vec<CommittedStrokePoint>,
 }
 
+/// WASM (TASK-208 follow-up): pen-up context for a deferred NaturalPaint commit —
+/// mirrors `PendingWasmStrokeCommit` but carries the impasto/history extras the NP
+/// apply needs (separate color + height tile streams, impasto light, and the
+/// per-stroke `before_impasto_tiles` snapshot).
+#[cfg(target_arch = "wasm32")]
+struct PendingWasmNPCommit {
+    seq: u64,
+    doc_id: String,
+    layer_id: String,
+    stroke_seed: u64,
+    is_eraser: bool,
+    mono_thresh: u8,
+    doc_rect: RectI32,
+    impasto_light: Option<crate::document::ImpastoLayerLight>,
+    before_tiles: HashMap<TileCoord, Option<Arc<TileData>>>,
+    before_epochs: HashMap<TileCoord, u64>,
+    before_impasto_tiles: Option<HashMap<TileCoord, Option<Arc<TileData>>>>,
+    scratch: Arc<dyn ScratchBackend>,
+    committed_pts: Vec<CommittedStrokePoint>,
+}
+
 /// Metadata captured at pen-up for the post-commit Step C (shared by the native
 /// synchronous commit and the WASM deferred apply).
 struct PostCommitWork {
@@ -1498,6 +1520,9 @@ pub struct EngineCore {
     /// (non-blocking `map_async` state machine; applied by `poll_pending_wasm_commits`).
     #[cfg(target_arch = "wasm32")]
     pending_wasm_commits: VecDeque<PendingWasmStrokeCommit>,
+    /// WASM (TASK-208 follow-up): deferred NaturalPaint commits awaiting async readback.
+    #[cfg(target_arch = "wasm32")]
+    pending_wasm_np_commits: VecDeque<PendingWasmNPCommit>,
     /// CPU compatibility backend (`crate::cpu`). When `Some`, the renderer slot stays empty and
     /// every frame, stroke and offscreen render runs on the CPU (see `engine/cpu_mode.rs`).
     cpu: Option<Box<crate::cpu::backend::CpuBackend>>,
@@ -1713,6 +1738,8 @@ impl EngineCore {
             renderer: RendererSlot(renderer.map(Box::new)),
             #[cfg(target_arch = "wasm32")]
             pending_wasm_commits: VecDeque::new(),
+            #[cfg(target_arch = "wasm32")]
+            pending_wasm_np_commits: VecDeque::new(),
             cpu,
             is_visual_target,
             gpu_preferences: config.gpu_preferences,
@@ -3683,19 +3710,83 @@ impl EngineCore {
                 scratch,
                 mono_thresh,
                 doc_rect,
-            } => match self.renderer.commit_natural_paint_to_layer() {
-                Ok(batch) => GpuCommitResult::NaturalPaint {
-                    batch,
-                    scratch,
-                    mono_thresh,
-                    doc_rect,
-                },
-                Err(err) => {
-                    eprintln!("[ink-engine] GPU natural paint commit failed: {err}");
-                    self.renderer.clear_live_stroke();
-                    return;
-                }
-            },
+            } => {
+                #[cfg(target_arch = "wasm32")]
+                let np_result =
+                    match self.renderer.commit_natural_paint_to_layer_async() {
+                        Ok(NaturalPaintCommitBegin::Submitted(seq)) => {
+                            // TASK-208 follow-up: readback in flight — defer Step B/C
+                            // exactly like the sparse wasm commit path below.
+                            let impasto_light = active.brush.impasto_layer_light();
+                            let before_impasto_tiles = match &active.kind {
+                                ActiveStrokeKind::NaturalPaint {
+                                    before_impasto_tiles,
+                                    ..
+                                } => Some(before_impasto_tiles.clone()),
+                                _ => None,
+                            };
+                            let committed_pts = if self.collab_points_enabled {
+                                let mut ends = Vec::with_capacity(2);
+                                if let Some(first) = finalized_points.first() {
+                                    ends.push(CommittedStrokePoint::from(first.clone()));
+                                }
+                                if finalized_points.len() > 1 {
+                                    if let Some(last) = finalized_points.last() {
+                                        ends.push(CommittedStrokePoint::from(last.clone()));
+                                    }
+                                }
+                                ends
+                            } else {
+                                Vec::new()
+                            };
+                            self.pending_wasm_np_commits.push_back(PendingWasmNPCommit {
+                                seq,
+                                doc_id: active.doc_id.clone(),
+                                layer_id: active.layer_id.clone(),
+                                stroke_seed: active.stroke_seed,
+                                is_eraser: active.brush.is_effective_eraser(),
+                                mono_thresh,
+                                doc_rect,
+                                impasto_light,
+                                before_tiles: active.before_tiles.clone(),
+                                before_epochs: active.before_epochs.clone(),
+                                before_impasto_tiles,
+                                scratch,
+                                committed_pts,
+                            });
+                            self.dirty = true;
+                            return;
+                        }
+                        Ok(NaturalPaintCommitBegin::Immediate(batch)) => {
+                            GpuCommitResult::NaturalPaint {
+                                batch,
+                                scratch,
+                                mono_thresh,
+                                doc_rect,
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("[ink-engine] GPU natural paint commit failed: {err}");
+                            self.renderer.clear_live_stroke();
+                            return;
+                        }
+                    };
+                #[cfg(not(target_arch = "wasm32"))]
+                let np_result = match self.renderer.commit_natural_paint_to_layer() {
+                    Ok(batch) => GpuCommitResult::NaturalPaint {
+                        batch,
+                        scratch,
+                        mono_thresh,
+                        doc_rect,
+                    },
+                    Err(err) => {
+                        eprintln!("[ink-engine] GPU natural paint commit failed: {err}");
+                        self.renderer.clear_live_stroke();
+                        return;
+                    }
+                };
+                np_result
+            }
             PreCommitInput::Mask {
                 scratch,
                 mask_tiles,
@@ -4145,6 +4236,36 @@ impl EngineCore {
                 }
             }
         }
+        // TASK-208 follow-up: drain deferred NaturalPaint commits (async map_async
+        // readback state machine — the NP pen-up path on wasm32 never blocks).
+        let np_drained = match self.renderer.0.as_mut() {
+            Some(renderer) => renderer.drain_natural_paint_commits(),
+            None => Vec::new(),
+        };
+        for (seq, result) in np_drained {
+            let Some(idx) = self
+                .pending_wasm_np_commits
+                .iter()
+                .position(|p| p.seq == seq)
+            else {
+                continue;
+            };
+            let Some(pending) = self.pending_wasm_np_commits.remove(idx) else {
+                continue;
+            };
+            match result {
+                Ok(batch) => self.apply_pending_np_commit(pending, batch),
+                Err(err) => {
+                    eprintln!(
+                        "[ink-engine] WASM deferred natural paint commit failed: {err}"
+                    );
+                    if let Some(renderer) = self.renderer.0.as_mut() {
+                        renderer.clear_live_stroke();
+                    }
+                    self.dirty = true;
+                }
+            }
+        }
         // Orphan safety net: a renderer rebuild (device-lost recovery) replaces the brush
         // engine and drops its chunk queue — engine-side entries can never match again.
         // Drop them so the live overlay does not stay stuck.
@@ -4156,6 +4277,21 @@ impl EngineCore {
             .unwrap_or(false);
         if !chunks_pending && !self.pending_wasm_commits.is_empty() {
             self.pending_wasm_commits.clear();
+            if let Some(renderer) = self.renderer.0.as_mut() {
+                renderer.clear_live_stroke();
+            }
+            self.dirty = true;
+        }
+        // Orphan safety net (NaturalPaint): a renderer rebuild drops the pending NP queue —
+        // engine-side entries can never match again. Drop them so the overlay does not stick.
+        let np_chunks_pending = self
+            .renderer
+            .0
+            .as_ref()
+            .map(|r| r.brush_engine().wasm_np_commits_pending())
+            .unwrap_or(false);
+        if !np_chunks_pending && !self.pending_wasm_np_commits.is_empty() {
+            self.pending_wasm_np_commits.clear();
             if let Some(renderer) = self.renderer.0.as_mut() {
                 renderer.clear_live_stroke();
             }
@@ -4297,6 +4433,127 @@ impl EngineCore {
                         collab_capture_id,
                     })
                 }
+            }
+        };
+
+        match post_work {
+            Some(work) => self.run_post_commit_work(work, pending.committed_pts),
+            None => {
+                self.renderer.clear_live_stroke();
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// WASM (TASK-208 follow-up): deferred Step B/C of a NaturalPaint pen-up commit —
+    /// applies the readback color + impasto tiles to the CPU grid, records CoW history +
+    /// collab captures, then runs the shared Step C. Mirrors the synchronous NP apply in
+    /// `finish_and_commit_gpu_stroke_inner` exactly.
+    #[cfg(target_arch = "wasm32")]
+    fn apply_pending_np_commit(
+        &mut self,
+        pending: PendingWasmNPCommit,
+        batch: CommittedNaturalPaintBatch,
+    ) {
+        let post_work: Option<PostCommitWork> = {
+            let mut mgr = self.documents.write();
+            let Some(doc) = mgr.get_document_mut(&pending.doc_id) else {
+                if let Some(renderer) = self.renderer.0.as_mut() {
+                    renderer.clear_live_stroke();
+                }
+                return;
+            };
+            let doc_w = doc.dimensions.width;
+            let doc_h = doc.dimensions.height;
+            let Some(layer) = doc.layer_mut(&pending.layer_id) else {
+                if let Some(renderer) = self.renderer.0.as_mut() {
+                    renderer.clear_live_stroke();
+                }
+                return;
+            };
+
+            let mut drect = RectI32::empty();
+            for &(c, _, _) in &batch.color_tiles {
+                drect = drect.union(RectI32::new(
+                    c.tx * TILE_SIZE as i32,
+                    c.ty * TILE_SIZE as i32,
+                    TILE_SIZE as u32,
+                    TILE_SIZE as u32,
+                ));
+            }
+            let (mut all_deltas, cleared) = layer.grid.apply_gpu_committed_tiles_with_epochs(
+                &pending.layer_id,
+                batch.color_tiles,
+                &pending.before_tiles,
+                Some(&pending.before_epochs),
+                pending.mono_thresh,
+            );
+            if !batch.impasto_tiles.is_empty() {
+                let before_imp = pending
+                    .before_impasto_tiles
+                    .as_ref()
+                    .unwrap_or(&pending.before_tiles);
+                let (imp_deltas, _) = layer.grid.apply_gpu_committed_impasto_tiles_with_epochs(
+                    &pending.layer_id,
+                    batch.impasto_tiles,
+                    before_imp,
+                    Some(&pending.before_epochs),
+                );
+                all_deltas.extend(imp_deltas);
+                if let Some(light) = pending.impasto_light {
+                    layer.meta.impasto_light = Some(light);
+                }
+            }
+            let dlods = layer.grid.dirty_lods.each_mut().map(|set| set.drain().collect());
+            if all_deltas.is_empty() {
+                None
+            } else {
+                let thumb_job = ThumbnailJob {
+                    doc_id: pending.doc_id.clone(),
+                    layer_id: pending.layer_id.clone(),
+                    doc_w,
+                    doc_h,
+                    layer_version: layer.grid.layer_version,
+                    is_mask: false,
+                };
+                let (action_type, label) = if pending.is_eraser {
+                    ("erase", "Erase")
+                } else {
+                    ("brush", "Brush Stroke")
+                };
+                let touched_coords = stroke_touched_raster_coords(&all_deltas, &cleared);
+                let stroke_id = format!("stroke-{}", pending.stroke_seed);
+                let entry_id = doc.record_stroke_deltas(
+                    &pending.layer_id,
+                    action_type,
+                    label,
+                    all_deltas,
+                    Some("local".to_string()),
+                    Some(stroke_id.clone()),
+                );
+                let collab_capture_id = crate::collab::capture_layer_tiles(
+                    doc,
+                    &pending.layer_id,
+                    &touched_coords,
+                )
+                .and_then(|cap| crate::collab::store_tile_captures(vec![cap]));
+                let history = doc.history.snapshot();
+                self.sync_viewport_frustum_locked(&mut mgr);
+                Some(PostCommitWork {
+                    doc_id: pending.doc_id,
+                    layer_id: pending.layer_id,
+                    entry_id,
+                    dirty_rect: drect.intersect(pending.doc_rect),
+                    history,
+                    mask_changed: false,
+                    dirty_lods: dlods,
+                    cleared_coords: cleared,
+                    scratch: Arc::clone(&pending.scratch),
+                    thumb_job,
+                    stroke_id,
+                    touched_coords,
+                    collab_capture_id,
+                })
             }
         };
 

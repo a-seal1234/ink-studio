@@ -20,7 +20,8 @@ use crate::memory::{
 };
 use crate::collab::{RemotePeerDraftManager, RemoteStrokePoint, RemoteStrokeStartParams};
 use crate::natural_paint::{
-    BristleRibbonSimulator, CommittedNaturalPaintBatch, GpuBristleCapsule, RibbonMeshBuilder,
+    BristleRibbonSimulator, CommittedNaturalPaintBatch, GpuBristleCapsule,
+    NaturalPaintCommitBegin, RibbonMeshBuilder,
     RibbonVertex,
 };
 use crate::selection::GpuSelectionOverlay;
@@ -3308,6 +3309,54 @@ impl GpuRenderer {
         res
     }
 
+    /// TASK-208 follow-up: begins a NaturalPaint pen-up commit (native: blocking; wasm32:
+    /// async readback state machine — completed by [`Self::drain_natural_paint_commits`]).
+    pub fn commit_natural_paint_to_layer_async(
+        &mut self,
+    ) -> Result<NaturalPaintCommitBegin, String> {
+        let before = self.total_allocated_vram_bytes();
+        self.tile_pool.begin_frame();
+        let res = self.brush_engine.commit_natural_paint_to_layer_async(
+            &self.device,
+            &self.queue,
+            &mut self.tile_pool,
+        );
+        if self
+            .brush_engine
+            .shrink_pools_if_oversized(&self.device, false)
+        {
+            self.compositor.invalidate_live_stroke_bind_groups();
+            let _ = self.device.poll(wgpu::PollType::Poll);
+            let after = self.total_allocated_vram_bytes();
+            self.uma_freed_bytes_since_flush = self
+                .uma_freed_bytes_since_flush
+                .saturating_add(before.saturating_sub(after));
+        }
+        res
+    }
+
+    /// WASM (TASK-208 follow-up): drains deferred NaturalPaint commits whose readback
+    /// resolved (non-blocking — unresolved chunks stay queued for a later frame).
+    #[cfg(target_arch = "wasm32")]
+    pub fn drain_natural_paint_commits(
+        &mut self,
+    ) -> Vec<(u64, Result<CommittedNaturalPaintBatch, String>)> {
+        self.tile_pool.begin_frame();
+        let res = self.brush_engine.drain_natural_paint_commits(
+            &self.device,
+            &self.queue,
+            &mut self.tile_pool,
+        );
+        if self
+            .brush_engine
+            .shrink_pools_if_oversized(&self.device, false)
+        {
+            self.compositor.invalidate_live_stroke_bind_groups();
+            let _ = self.device.poll(wgpu::PollType::Poll);
+        }
+        res
+    }
+
     pub fn clean_dirty_brush(&mut self, preset_key: Option<&str>) {
         self.brush_engine.clean_dirty_brush(preset_key);
     }
@@ -3487,6 +3536,19 @@ impl GpuRenderer {
         let was_active = self.brush_engine.is_active();
         if was_active {
             return Err("Cannot render brush preview during active stroke".to_string());
+        }
+
+        // TASK-208 follow-up audit: the NaturalPaint and color-mixing stamp previews
+        // commit tile readback synchronously — on wasm32 that wait panics
+        // (`map_async` callbacks cannot fire mid-call, so the `gpu_sync` fail-fast
+        // guard trips). Fail gracefully before any GPU work: `renderNativeScratchpadPreview`
+        // catches the error and the UI falls back to its 2D canvas replay preview.
+        #[cfg(target_arch = "wasm32")]
+        if preview_brush.is_natural_paint_brush() || preview_brush.is_color_mixing_stamp_brush() {
+            return Err(
+                "natural paint / color-mixing brush preview requires synchronous GPU readback; not available on the web engine (2D fallback)"
+                    .to_string(),
+            );
         }
 
         // Guaranteed cleanup scope: even if any `?` step fails mid-preview, always reset live

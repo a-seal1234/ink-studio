@@ -1002,6 +1002,15 @@ impl DirtyBrushGpuBank {
         queue: &wgpu::Queue,
         preset_key: &str,
     ) -> Option<Vec<GpuBristleSlot>> {
+        // WASM (TASK-208 follow-up audit): this helper readback uses the blocking
+        // `gpu_sync` wait, which fail-fasts (panics) on wasm32. It is strictly a
+        // headless-Rust-test helper, but guard it anyway so any future wasm32 caller
+        // degrades to `None` instead of trapping.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (device, queue, preset_key);
+            return None;
+        }
         let (_, buf, _) = self.bristle_buffers.get(preset_key)?;
         let size = (TOTAL_BRISTLE_SLOTS * std::mem::size_of::<GpuBristleSlot>()) as u64;
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
