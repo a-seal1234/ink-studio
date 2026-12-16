@@ -473,6 +473,17 @@ export async function bake3DToRasterLayer(options: Bake3DOptions): Promise<Bake3
 
     offscreenRenderer.render(scene, renderCamera);
 
+    // Adreno/Android hardening (TASK-208 bake fix): force the drawing buffer to
+    // complete before the 2D copy. preserveDrawingBuffer keeps the buffer alive,
+    // but some mobile drivers still hand back a transparent (0,0,0,0) readback
+    // when the composite has not flushed — which bakes an invisible "missing
+    // image" layer onto the document.
+    const bakeGl = offscreenRenderer.getContext();
+    if (bakeGl && typeof bakeGl.flush === 'function') {
+      bakeGl.flush();
+      if (typeof bakeGl.finish === 'function') bakeGl.finish();
+    }
+
     // 2. Transfer WebGL frame buffer to standard 2D document layer
     rasterCanvas = document.createElement('canvas');
     rasterCanvas.width = targetWidth;

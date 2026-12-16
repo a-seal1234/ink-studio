@@ -17,6 +17,22 @@ export interface InkWasmModule {
   dispatch_command(cmd: string, args: unknown): unknown;
   push_pen_samples_f32(buf: Float32Array): boolean;
   push_touch_samples_f32(buf: Float32Array): boolean;
+  /** Zero-copy bake/raster ingest (Uint8Array borrowed as &[u8] in wasm). */
+  ingest_dirty_rect(
+    docId: string,
+    layerId: string,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    isMask: boolean,
+    recordHistory: boolean,
+    actionType: string,
+    label: string,
+    peerId: string | null,
+    strokeId: string | null,
+    bytes: Uint8Array,
+  ): unknown;
 }
 
 let mod: InkWasmModule | null = null;
@@ -108,6 +124,49 @@ export async function dispatchWasm(cmd: string, args: unknown): Promise<unknown>
 export function pushPenSamplesF32(buf: Float32Array): boolean {
   if (!mod || !initialized) return false;
   return mod.push_pen_samples_f32(buf);
+}
+
+/**
+ * Bake/raster ingest (TASK-208 web): routes raw pixel bytes through the dedicated
+ * zero-copy wasm binding instead of the JSON dispatch channel — mirrors native
+ * `ingestNativeDirtyRect`'s raw-body IPC without the multi-MB JSON payload.
+ */
+export async function webIngestDirtyRect(params: {
+  docId: string;
+  layerId: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  isMask?: boolean;
+  recordHistory?: boolean;
+  actionType?: string;
+  label?: string;
+  peerId?: string;
+  strokeId?: string;
+  bytes: Uint8Array;
+}): Promise<unknown> {
+  if (!mod || !initialized) {
+    await wasmReady();
+  }
+  if (!mod || !initialized) {
+    throw new Error('ink-wasm engine not initialized (ingest_dirty_rect)');
+  }
+  return mod.ingest_dirty_rect(
+    params.docId,
+    params.layerId,
+    Math.round(params.x),
+    Math.round(params.y),
+    Math.max(1, Math.round(params.width)),
+    Math.max(1, Math.round(params.height)),
+    params.isMask === true,
+    params.recordHistory !== false,
+    params.actionType ?? 'raster',
+    params.label ?? 'Edit Layer',
+    params.peerId ?? null,
+    params.strokeId ?? null,
+    params.bytes,
+  );
 }
 
 /** Packed finger-touch samples (same layout, backend 4). */

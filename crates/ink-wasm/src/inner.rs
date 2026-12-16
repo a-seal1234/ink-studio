@@ -166,6 +166,49 @@ pub fn push_pen_samples_f32(buf: &[f32]) -> Result<bool, JsValue> {
     .map_err(|e| JsValue::from_str(&e))
 }
 
+/// Bake/raster ingest hot path (TASK-208 web): raw `Uint8Array` RGBA8/mask bytes
+/// are borrowed as `&[u8]` (no JSON bloat) and written into the document layer,
+/// mirroring native `native_engine_ingest_dirty_rect` (raw-body + headers IPC).
+#[wasm_bindgen]
+pub fn ingest_dirty_rect(
+    doc_id: &str,
+    layer_id: &str,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    is_mask: bool,
+    record_history: bool,
+    action_type: &str,
+    label: &str,
+    peer_id: Option<String>,
+    stroke_id: Option<String>,
+    bytes: &[u8],
+) -> Result<JsValue, JsValue> {
+    match with_app(|app| {
+        commands::ingest_dirty_rect(
+            app,
+            doc_id,
+            layer_id,
+            x,
+            y,
+            width,
+            height,
+            is_mask,
+            record_history,
+            action_type,
+            label,
+            peer_id,
+            stroke_id,
+            bytes,
+        )
+    }) {
+        None => Err(JsValue::from_str("ink-wasm: engine not initialized")),
+        Some(Ok(v)) => value_to_js(&v),
+        Some(Err(e)) => Err(JsValue::from_str(&e)),
+    }
+}
+
 /// Push packed finger-touch samples as a `Float32Array` (same 9-float layout;
 /// `pressure`/`tilt*` may be zero — the parser defaults apply). backend 4 = winink.
 #[wasm_bindgen]

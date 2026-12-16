@@ -186,7 +186,9 @@ export function useLayerClipboard(ctx: LayerManagerContext) {
               width: srcWidth,
               height: srcHeight,
               bytes,
-              recordHistory: false,
+              // Record the pixel fill in engine history so Redo restores the
+              // raster content, not just an empty layer (TASK-208 bake fix).
+              recordHistory: true,
               actionType: 'layer',
               label: layerName,
             }).then(() => requestNativeThumbnails(docId, [newId]))

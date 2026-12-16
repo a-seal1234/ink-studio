@@ -78,6 +78,53 @@ fn doc_mutation<T>(
 /// Per-sample float layout: physX, physY, pressure, tiltX, tiltY, twist, timestampMs, phase, buttons.
 pub const F32_SAMPLE_FLOATS: usize = 9;
 
+/// Bake/raster ingest (TASK-208 web wiring): mirrors `native_docs::ingest_dirty_rect` —
+/// barrier-flush active strokes, write raw bytes into the layer grid through the engine
+/// Document API (tile writes + dirty-for-render + history handled engine-side), then sync
+/// the active document so the compositor picks up the new pixels.
+pub fn ingest_dirty_rect(
+    app: &mut WasmApp,
+    doc_id: &str,
+    layer_id: &str,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    is_mask: bool,
+    record_history: bool,
+    action_type: &str,
+    label: &str,
+    peer_id: Option<String>,
+    stroke_id: Option<String>,
+    bytes: &[u8],
+) -> Result<Value, String> {
+    app.handle.barrier_flush_active_stroke(true);
+    let result = {
+        let docs = app.handle.documents();
+        let mut mgr = docs.write();
+        let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+        let doc = mgr
+            .get_document_mut(doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        let rect = ink_engine::RectI32::new(x, y, width.max(0) as u32, height.max(0) as u32);
+        doc.ingest_dirty_rect(
+            layer_id,
+            rect,
+            bytes,
+            is_mask,
+            record_history,
+            action_type,
+            label,
+            peer_id,
+            stroke_id,
+            Some(scratch.as_ref()),
+        )?;
+        snap_json(doc)
+    };
+    app.handle.send_command(EngineCommand::SyncActiveDocument);
+    result
+}
+
 pub fn parse_f32_samples(buf: &[f32], backend: u8) -> Result<Vec<NativeInputSample>, String> {
     if buf.len() % F32_SAMPLE_FLOATS != 0 {
         return Err(format!(
@@ -650,6 +697,31 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
             Ok(json!(null))
         }
 
+        // Bake/raster ingest — JSON-args fallback. The bridge's web branch uses the
+        // zero-copy `ingest_dirty_rect` binding (Uint8Array) instead; this arm keeps
+        // direct/test callers working with a plain byte array.
+        "native_engine_ingest_dirty_rect" => {
+            let doc_id = doc_id_of(app, &args);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let bytes: Vec<u8> = typed_arg(&args, "bytes")?.ok_or("bytes required")?;
+            ingest_dirty_rect(
+                app,
+                &doc_id,
+                &layer_id,
+                i32_arg(&args, "x", 0),
+                i32_arg(&args, "y", 0),
+                u32_arg(&args, "width", 0) as i32,
+                u32_arg(&args, "height", 0) as i32,
+                bool_arg(&args, "isMask", false),
+                bool_arg(&args, "recordHistory", true),
+                &str_arg(&args, "actionType").unwrap_or_else(|| "raster".to_string()),
+                &str_arg(&args, "label").unwrap_or_else(|| "Edit Layer".to_string()),
+                str_arg(&args, "peerId"),
+                str_arg(&args, "strokeId"),
+                &bytes,
+            )
+        }
+
         // ============ offscreen previews + Storage/IO + native-only =============
         // Safe no-op stubs (preview images have no Web delivery channel in TASK-208;
         // full OPFS persistence lands in TASK-209). Null mirrors native Ok(None).
@@ -668,7 +740,6 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
         | "native_engine_read_layer_rgba"
         | "native_engine_read_layer_mask_rgba"
         | "native_engine_capture_timelapse_frame"
-        | "native_engine_ingest_dirty_rect"
         | "native_engine_purge_memory"
         | "native_engine_retry_gpu"
         | "native_engine_get_memory_stats"

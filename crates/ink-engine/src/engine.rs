@@ -5580,7 +5580,22 @@ impl EngineCore {
 
         let mut samples = std::mem::take(&mut self.merged_samples);
         let mut consumed = 0usize;
+        // WASM (TASK-208): the engine shares the main thread with React + rendering.
+        // On slow devices / heavy brushes an unbounded catch-up loop (hundreds of
+        // coalesced samples x expensive per-sample dab work) starves frames —
+        // measured 14-18 fps collapse under CPU throttle. Always process the first
+        // sample (guaranteed stroke progress), then yield once the ~6 ms budget is
+        // spent; the remainder rides the existing `consumed < len` stash path into
+        // the next tick. Native keeps the unbounded loop (separate engine thread).
+        #[cfg(target_arch = "wasm32")]
+        let drain_budget_start = Instant::now();
         for sample in &samples {
+            #[cfg(target_arch = "wasm32")]
+            if consumed > 0
+                && drain_budget_start.elapsed().as_secs_f64() * 1000.0 > 6.0
+            {
+                break;
+            }
             let deferred_for_replay = self.process_tablet_sample(*sample);
             if deferred_for_replay {
                 // Incoming `phase == 1` deferred an active stroke commit until after `present()`;

@@ -18,6 +18,7 @@ import type {
   PressureCurveSettings,
 } from '../types/settings';
 import { resolveDualBrushConfig } from './dualBrushConfig';
+import { webIngestDirtyRect } from './wasmEngineClient';
 import {
   isEngineBackendActive,
   isWebEngineEnabled,
@@ -2957,6 +2958,27 @@ export async function ingestNativeDirtyRect(params: {
   strokeId?: string;
 }): Promise<NativeDocumentMetaSnapshot | null> {
   if (!cachedNativeActive || !isEngineBackendActive()) return null;
+  // TASK-208 web: Tauri's raw-bytes-body + headers IPC shape does not exist in the
+  // browser. Route pixels through the dedicated zero-copy wasm binding (Uint8Array
+  // borrowed as &[u8]) instead of the JSON dispatch channel — same engine-side
+  // ingest (tiles + dirty rect + history) as native.
+  if (isWebEngineMode()) {
+    return (await webIngestDirtyRect({
+      docId: params.docId,
+      layerId: params.layerId,
+      x: params.x,
+      y: params.y,
+      width: params.width,
+      height: params.height,
+      isMask: params.isMask,
+      recordHistory: params.recordHistory,
+      actionType: params.actionType,
+      label: params.label,
+      peerId: params.peerId,
+      strokeId: params.strokeId,
+      bytes: params.bytes,
+    })) as NativeDocumentMetaSnapshot;
+  }
   const invoke = await getTauriInvoke();
   const payload =
     params.bytes.byteOffset === 0 && params.bytes.byteLength === params.bytes.buffer.byteLength
