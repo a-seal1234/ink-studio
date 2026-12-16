@@ -473,6 +473,19 @@ export function formatCursorRingTransform(
   return `translate3d(${x}px, ${y}px, 0) translate(-50%, -50%) rotate(${rotation}deg) scale(${fx}, ${fy}) rotate(${tipAngleDeg}deg)`;
 }
 
+/**
+ * Firefox's WebGPU surface/present is not compatible with the engine's wgpu
+ * webgpu backend (the canvas stays black even though engine logic runs), so
+ * hiding the OS cursor for the engine-drawn brush ring would leave the canvas
+ * with no visible cursor at all. Keep the OS cursor on Firefox; Chromium-based
+ * browsers remain the primary supported target.
+ */
+export function isFirefoxBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const ua = navigator.userAgent || '';
+  return /Firefox\//.test(ua) && !/Seamonkey|Waterfox/.test(ua);
+}
+
 export function getCursorStyle({
   isOverCanvas,
   isResizingBrush,
@@ -511,7 +524,7 @@ export function getCursorStyle({
     return { cursor: 'text' };
   }
   if (tool === 'fill' && fillMethod === 'paint-unfilled') {
-    return { cursor: isOverCanvas ? 'none' : 'default' };
+    return { cursor: isOverCanvas && !isFirefoxBrowser() ? 'none' : 'default' };
   }
   if (
     tool === 'select-rect' ||
@@ -526,7 +539,7 @@ export function getCursorStyle({
     return { cursor: 'crosshair' };
   }
   if (tool === 'liquify' || tool === 'retouch') {
-    return { cursor: isOverCanvas ? 'none' : 'default' };
+    return { cursor: isOverCanvas && !isFirefoxBrowser() ? 'none' : 'default' };
   }
   if (tool === 'transform' || tool === '3d') {
     return { cursor: 'default' };
@@ -538,7 +551,7 @@ export function getCursorStyle({
     tool === 'select-pen' ||
     tool === 'select-eraser'
   ) {
-    return { cursor: isOverCanvas ? 'none' : 'default' };
+    return { cursor: isOverCanvas && !isFirefoxBrowser() ? 'none' : 'default' };
   }
   return { cursor: isOverCanvas ? 'crosshair' : 'default' };
 }
