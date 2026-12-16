@@ -11,6 +11,7 @@ import { useCanvasEffects } from './canvasArea/useCanvasEffects';
 import { useCompositorViewport } from './canvasArea/useCompositorViewport';
 import { useCanvasPointerHandlers } from './canvasArea/useCanvasPointerHandlers';
 import { useWasmCanvasMount } from './canvasArea/useWasmCanvasMount';
+import { WebEngineStatusBanner } from './canvasArea/WebEngineStatusBanner';
 import { CanvasArtboardOverlays } from './canvasArea/CanvasArtboardOverlays';
 import { CanvasViewportHud } from './canvasArea/CanvasViewportHud';
 import { NativeEngineRecoveryBanner } from './canvasArea/NativeEngineRecoveryBanner';
@@ -289,7 +290,9 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
       <main
         ref={viewportRef}
         className="flex-1 bg-ui-canvas-matte overflow-hidden relative select-none"
-      />
+      >
+        <WebEngineStatusBanner />
+      </main>
     );
   }
 
@@ -320,6 +323,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
         ...getCursorStyle({ ...cursorStyleBase, isOverCanvas: false }),
       }}
     >
+      <WebEngineStatusBanner />
       {/* Sleek Floating Pill Slider near Canvas Edge for Brush Size & Opacity */}
       {showFloatingPill && (
         <FloatingBrushPill
