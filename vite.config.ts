@@ -3,6 +3,8 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import process from "node:process";
 // @ts-expect-error type error without @types/node package
+import fs from "node:fs";
+// @ts-expect-error type error without @types/node package
 import { fileURLToPath } from "node:url";
 
 const host = process.env.TAURI_DEV_HOST;
@@ -72,7 +74,27 @@ export default defineConfig(() => ({
   server: {
     port: 1420,
     strictPort: true,
-    host: host || false,
+    // Web target mode: bind all interfaces so LAN/Tailscale devices (Pad 8
+    // testing) can reach the dev server; allow *.ts.net Host headers.
+    // Tauri dev (default) keeps the localhost-only binding untouched.
+    host: webTarget ? "0.0.0.0" : host || false,
+    allowedHosts: webTarget ? [".ts.net"] : undefined,
+    // Web target + INK_WEB_HTTPS=1: serve over HTTPS with a self-signed cert —
+    // remote devices (Pad 8 over Tailscale) need a secure context for WebGPU
+    // (plain http gives requestAdapter() = null). Certs live in INK_WEB_TLS_DIR
+    // (default ~/.local/share/inkstudio-web-tls) and are never committed.
+    https:
+      webTarget && process.env.INK_WEB_HTTPS === "1"
+        ? (() => {
+            const dir =
+              process.env.INK_WEB_TLS_DIR ||
+              `${process.env.HOME}/.local/share/inkstudio-web-tls`;
+            return {
+              cert: fs.readFileSync(`${dir}/cert.pem`),
+              key: fs.readFileSync(`${dir}/key.pem`),
+            };
+          })()
+        : undefined,
     hmr: host
       ? {
           protocol: "ws",
