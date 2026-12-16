@@ -17,6 +17,7 @@ import {
   AppSettings,
   DEFAULT_APP_SETTINGS,
   DesktopGraphicsApi,
+  isAndroidRuntime,
   GpuPowerPreference,
   GpuTexturePoolPreset,
   PerformancePresetId,
@@ -965,6 +966,39 @@ export const PerformanceSettingsTab: React.FC<PerformanceSettingsTabProps> = ({
           </div>
         )}
       </section>
+
+      {/* TASK-198: Android stylus-only drawing (palm rejection companion).
+          Only shown on Android touch devices; on desktop finger drawing is
+          a WebView concern and this switch would be meaningless. */}
+      {isAndroidRuntime() && (
+        <section
+          className="rounded-ui-md bg-ui-header p-3.5 border border-ui-subtle"
+          data-testid="performance-stylus-only-section"
+        >
+          <div className="text-[10px] uppercase tracking-wider text-ui-muted font-medium">
+            {t('Tablet Input (Android)')}
+          </div>
+          <label className="flex items-center justify-between gap-3 py-2 cursor-pointer">
+            <span className="min-w-0">
+              <span className="block text-xs text-ui-primary">
+                {t('Stylus-only drawing (Disable finger drawing)')}
+              </span>
+              <span className="block text-[11px] text-ui-muted mt-0.5">
+                {t(
+                  'On the canvas, only the pen draws. Finger taps on UI and two-finger pan/zoom still work; palms are always rejected.'
+                )}
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              data-testid="performance-stylus-only-toggle"
+              aria-label={t('Stylus-only drawing (Disable finger drawing)')}
+              checked={settings.stylusOnlyDrawing}
+              onChange={(e) => patchManual({ stylusOnlyDrawing: e.target.checked })}
+            />
+          </label>
+        </section>
+      )}
     </div>
   );
 };

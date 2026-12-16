@@ -8,6 +8,10 @@
 use super::config::{
     CspBlendTipsMode, CspBrushCombineMode, DualBrushCompositeMode, NativeBrushConfig,
 };
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 use super::dynamics::GpuBrushDab;
 use super::shaders::{
     build_brush_dab_wgsl, build_stroke_dab_compute_wgsl, build_stroke_post_tile_wgsl,
@@ -24,8 +28,13 @@ use crate::natural_paint::{
 use crate::tiles::{RectI32, SparseLayerGrid, TileCoord, TILE_SIZE};
 use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, OnceLock};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// Global count of GPU compute dispatches issued by the stamp brush engine (WASM debug counter).
+pub static DAB_COMPUTE_DISPATCHES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 const UNIFORM_STRIDE: u64 = 256;
 
@@ -188,7 +197,7 @@ struct SparseStrokePool {
     /// Number of slots handed out in the current stroke (linear index of the next free slot).
     next_slot: u32,
     /// Last time the pool was reset or grew; drives the idle TTL release.
-    last_used: std::time::Instant,
+    last_used: Instant,
 }
 
 impl SparseStrokePool {
@@ -200,7 +209,7 @@ impl SparseStrokePool {
             gen: 1,
             coord_to_slot: HashMap::new(),
             next_slot: 0,
-            last_used: std::time::Instant::now(),
+            last_used: Instant::now(),
         }
     }
 
@@ -306,7 +315,7 @@ impl SparseStrokePool {
     fn reset(&mut self) {
         self.coord_to_slot.clear();
         self.next_slot = 0;
-        self.last_used = std::time::Instant::now();
+        self.last_used = Instant::now();
     }
 
     /// Adds pages until `needed_total` slots fit (or every page is allocated). Existing slots stay
@@ -319,7 +328,7 @@ impl SparseStrokePool {
             cap += page_cap;
             self.gen = self.gen.saturating_add(1);
         }
-        self.last_used = std::time::Instant::now();
+        self.last_used = Instant::now();
     }
 
     /// Returns `(slot, is_newly_allocated)`.
@@ -376,6 +385,40 @@ pub struct CommittedTileBatch {
     pub tiles: Vec<(TileCoord, Vec<u8>, u64)>,
     /// Union document-space dirty rectangle of committed tiles.
     pub dirty_rect: RectI32,
+}
+
+/// WASM (TASK-207): one submitted commit chunk awaiting its non-blocking `map_async`
+/// readback.
+///
+/// `ready` is set by the `map_async` callback when the JS event loop resolves the promise
+/// (which can only happen between Rust executions on the main thread);
+/// `EngineCore::poll_pending_wasm_commits` polls these every frame and drains them once
+/// ready. Never blocks: no OS thread, no `std::thread::sleep`. Each chunk owns a FRESH
+/// staging buffer, so consecutive commits (rapid back-to-back strokes) never contend.
+#[cfg(target_arch = "wasm32")]
+struct PendingWasmChunk {
+    commit_id: u64,
+    doc_key: u32,
+    layer_key: u32,
+    staging: wgpu::Buffer,
+    total_readback_bytes: u64,
+    ready: Arc<AtomicBool>,
+    result: Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>>,
+    resolved_jobs: Vec<(TileCoord, i32, u32, u32, u64)>,
+    chunk_pins: Vec<u32>,
+    compact_solid_tiles: bool,
+    tile_bytes: usize,
+}
+
+/// WASM (TASK-207): FIFO bookkeeping for the chunks of one pen-up commit; a commit is
+/// emitted by [`GpuBrushEngine::drain_ready_wasm_chunks`] only once ALL its chunks have
+/// drained, so the engine always receives whole strokes.
+#[cfg(target_arch = "wasm32")]
+struct WasmCommitGroup {
+    commit_id: u64,
+    remaining: usize,
+    tiles: Vec<(TileCoord, Vec<u8>, u64)>,
+    err: Option<String>,
 }
 
 struct DabRenderPipelines {
@@ -513,6 +556,24 @@ pub struct GpuBrushEngine {
     use_resolved_output: bool,
     /// True while a Select Pen / Select Eraser stroke is active (disables clipping the live stroke preview to the old selection mask).
     is_selection_brush_stroke: bool,
+    /// WASM (TASK-207): submitted commit chunks awaiting their non-blocking `map_async`
+    /// readback (FIFO). Drained by [`GpuBrushEngine::drain_ready_wasm_chunks`] per frame.
+    #[cfg(target_arch = "wasm32")]
+    pending_wasm_chunks: VecDeque<PendingWasmChunk>,
+    /// WASM (TASK-207): per-commit FIFO bookkeeping; chunks of one commit drain together.
+    #[cfg(target_arch = "wasm32")]
+    wasm_commit_groups: VecDeque<WasmCommitGroup>,
+    /// WASM (TASK-207): monotonic commit id, assigned once per
+    /// `commit_to_layer_pool_with_selection` call.
+    #[cfg(target_arch = "wasm32")]
+    wasm_commit_id_counter: u64,
+    /// WASM (TASK-207): id assigned by the most recent commit call (the engine pairs its
+    /// deferred Step B/C state with this id when the readback drains).
+    #[cfg(target_arch = "wasm32")]
+    last_wasm_commit_id: u64,
+    /// WASM (TASK-207): true when the most recent commit call actually submitted chunk(s).
+    #[cfg(target_arch = "wasm32")]
+    wasm_last_commit_submitted: bool,
 }
 
 impl GpuBrushEngine {
@@ -1053,6 +1114,16 @@ impl GpuBrushEngine {
             dirty_post_tiles: HashSet::new(),
             use_resolved_output: false,
             is_selection_brush_stroke: false,
+            #[cfg(target_arch = "wasm32")]
+            pending_wasm_chunks: VecDeque::new(),
+            #[cfg(target_arch = "wasm32")]
+            wasm_commit_groups: VecDeque::new(),
+            #[cfg(target_arch = "wasm32")]
+            wasm_commit_id_counter: 1,
+            #[cfg(target_arch = "wasm32")]
+            last_wasm_commit_id: 0,
+            #[cfg(target_arch = "wasm32")]
+            wasm_last_commit_submitted: false,
         }
     }
 
@@ -3125,6 +3196,8 @@ impl GpuBrushEngine {
                         rows * (TILE_SIZE / 16) as u32,
                         1,
                     );
+                    DAB_COMPUTE_DISPATCHES
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 for (k, &(_, slot, _, _, _)) in chunk.iter().enumerate() {
                     let sx = ((k & 3) * TILE_SIZE) as u32;
@@ -3758,6 +3831,8 @@ impl GpuBrushEngine {
                     cp.set_pipeline(post_pipe);
                     cp.set_bind_group(0, post_bg, &[dyn_off]);
                     cp.dispatch_workgroups(cols * 16, rows * 16, 1);
+                    DAB_COMPUTE_DISPATCHES
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 for (k, &(_, _, _, dst_slot)) in chunk.iter().enumerate() {
                     let sx = ((k & 3) * TILE_SIZE) as u32;
@@ -3979,6 +4054,8 @@ impl GpuBrushEngine {
                         cp.set_pipeline(&wet_pipes.horiz);
                         cp.set_bind_group(0, wet_h_bg, &[dyn_off]);
                         cp.dispatch_workgroups(cols * 4, horiz_wg_y, 1);
+                        DAB_COMPUTE_DISPATCHES
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     {
                         let mut cp = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -3988,6 +4065,8 @@ impl GpuBrushEngine {
                         cp.set_pipeline(&wet_pipes.vert);
                         cp.set_bind_group(0, wet_v_bg, &[dyn_off]);
                         cp.dispatch_workgroups(cols * 64, 4, 1);
+                        DAB_COMPUTE_DISPATCHES
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     for (k, &(_, dst_slot)) in chunk.iter().enumerate() {
                         encoder.copy_texture_to_texture(
@@ -4166,6 +4245,15 @@ impl GpuBrushEngine {
         mono_layer: bool,
         selection: Option<&crate::selection::GpuSelectionOverlay>,
     ) -> Result<CommittedTileBatch, String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            // Assign this call a commit id. The flag tells the engine whether any chunk
+            // was actually submitted (the early returns below leave it false), so the
+            // engine only defers Step B/C when a readback is genuinely in flight.
+            self.wasm_last_commit_submitted = false;
+            self.last_wasm_commit_id = self.wasm_commit_id_counter;
+            self.wasm_commit_id_counter = self.wasm_commit_id_counter.wrapping_add(1);
+        }
         if !self.active {
             return Ok(CommittedTileBatch {
                 tiles: Vec::new(),
@@ -4280,12 +4368,16 @@ impl GpuBrushEngine {
         };
 
         let tile_bytes = TILE_SIZE * TILE_SIZE * 4;
+        #[cfg(not(target_arch = "wasm32"))]
         let mut tiles = Vec::with_capacity(jobs.len());
+        #[cfg(target_arch = "wasm32")]
+        let tiles: Vec<(TileCoord, Vec<u8>, u64)> = Vec::new();
         // Large commits (e.g. filling a whole manga page) compact uniform tiles to their single
         // RGBA8 pixel while reading back, so the batch never holds hundreds of 256 KiB buffers.
         let compact_solid_tiles = jobs.len() > 2 * crate::gpu_sync::MAX_COMMIT_CHUNK_TILES;
         let mut dirty_rect = RectI32::empty();
 
+        #[cfg(not(target_arch = "wasm32"))]
         struct InFlightStampCommit {
             rb_idx: usize,
             sub_idx: wgpu::SubmissionIndex,
@@ -4295,6 +4387,7 @@ impl GpuBrushEngine {
             chunk_pins: Vec<u32>,
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         let drain_in_flight = |readback_bufs: &[wgpu::Buffer; 2],
                                gpu_pool: &mut GpuTilePool,
                                fl: InFlightStampCommit,
@@ -4347,6 +4440,7 @@ impl GpuBrushEngine {
         };
 
         let mut ubytes = Vec::with_capacity(buf_tile_req * UNIFORM_STRIDE as usize);
+        #[cfg(not(target_arch = "wasm32"))]
         let mut prev_in_flight: Option<InFlightStampCommit> = None;
 
         let doc_key = gpu_pool.intern_doc(doc_id);
@@ -4358,6 +4452,13 @@ impl GpuBrushEngine {
             let pre_items: Vec<(GpuTileKey, &crate::tiles::TileData)> = chunk
                 .iter()
                 .filter_map(|&(coord, _)| {
+                    #[cfg(target_arch = "wasm32")]
+                    if self.wasm_pending_commit_covers(doc_key, layer_key, coord) {
+                        // An earlier commit for this tile is still in flight and its atlas
+                        // slot holds fresher pixels than the CPU copy; uploading the stale
+                        // CPU tile would clobber them.
+                        return None;
+                    }
                     layer_grid.tiles.get(&coord).map(|tile| {
                         (
                             GpuTileKey {
@@ -4385,13 +4486,35 @@ impl GpuBrushEngine {
                     coord,
                 };
                 let base_slot: i32 = if let Some(existing_tile) = layer_grid.tiles.get(&coord) {
-                    match gpu_pool.ensure_tile_uploaded_growable(
+                    // WASM: an earlier commit for this tile may still be in flight (its
+                    // readback pending); the resident atlas slot then holds fresher pixels
+                    // than the CPU copy. Re-uploading the stale CPU tile would clobber
+                    // them, so commit onto the resident slot instead.
+                    #[cfg(target_arch = "wasm32")]
+                    let in_flight_slot = self
+                        .wasm_pending_commit_covers(doc_key, layer_key, coord)
+                        .then(|| gpu_pool.get_slot(&key))
+                        .flatten();
+                    #[cfg(target_arch = "wasm32")]
+                    let ensured = match in_flight_slot {
+                        Some(bs) => Ok(bs),
+                        None => gpu_pool.ensure_tile_uploaded_growable(
+                            device,
+                            queue,
+                            key,
+                            existing_tile,
+                            scratch,
+                        ),
+                    };
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let ensured = gpu_pool.ensure_tile_uploaded_growable(
                         device,
                         queue,
                         key,
                         existing_tile,
                         scratch,
-                    ) {
+                    );
+                    match ensured {
                         Ok(bs) => {
                             gpu_pool.pin_slot(bs);
                             chunk_pins.push(bs);
@@ -4401,6 +4524,7 @@ impl GpuBrushEngine {
                             for s in chunk_pins {
                                 gpu_pool.unpin_slot(s);
                             }
+                            #[cfg(not(target_arch = "wasm32"))]
                             if let Some(prev) = prev_in_flight.take() {
                                 let _ = drain_in_flight(
                                     &self.commit_rgba8_readback_bufs,
@@ -4512,6 +4636,8 @@ impl GpuBrushEngine {
                     cp.set_pipeline(commit_pipe);
                     cp.set_bind_group(0, &commit_bg, &[dyn_off]);
                     cp.dispatch_workgroups(cols * 16, rows * 16, 1);
+                    DAB_COMPUTE_DISPATCHES
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 // The atlas receives exactly the dithered RGBA8 bytes the CPU tile gets, so the
                 // GPU copy and the CPU truth stay bit-identical across evictions.
@@ -4545,53 +4671,127 @@ impl GpuBrushEngine {
                 }
             }
 
-            let rb_idx = self.commit_rb_idx;
-            self.commit_rb_idx ^= 1;
-            let readback_buf = &self.commit_rgba8_readback_bufs[rb_idx];
-
             let total_readback_bytes = (resolved_jobs.len() * tile_bytes) as u64;
-            encoder.copy_buffer_to_buffer(
-                &self.commit_rgba8_storage_buf,
-                0,
-                readback_buf,
-                0,
-                total_readback_bytes,
-            );
 
-            let sub_idx = queue.submit(Some(encoder.finish()));
+            #[cfg(target_arch = "wasm32")]
+            {
+                // WASM (TASK-207): fresh staging buffer per chunk + non-blocking
+                // `map_async`. The callback only records the result and flips an
+                // `AtomicBool`; it fires on the JS event loop (between Rust executions),
+                // and `EngineCore::poll_pending_wasm_commits` drains ready chunks once per
+                // frame. No thread, no sleep; each commit owns its staging buffer, so a
+                // second stroke can start immediately even while the first one's readback
+                // is still in flight.
+                let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ink-tile-commit-rgba8-wasm-readback"),
+                    size: total_readback_bytes,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_buffer_to_buffer(
+                    &self.commit_rgba8_storage_buf,
+                    0,
+                    &staging,
+                    0,
+                    total_readback_bytes,
+                );
+                queue.submit(Some(encoder.finish()));
 
-            // Kick off async map immediately, then drain previous chunk while GPU runs this one!
-            let slice = readback_buf.slice(0..total_readback_bytes);
-            let (tx, rx) = std::sync::mpsc::channel();
-            slice.map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx.send(res);
-            });
-            let cur = InFlightStampCommit {
-                rb_idx,
-                sub_idx,
-                total_readback_bytes,
-                rx,
-                resolved_jobs,
-                chunk_pins,
-            };
-            if let Some(prev) = prev_in_flight.take() {
-                if let Err(err) =
-                    drain_in_flight(&self.commit_rgba8_readback_bufs, gpu_pool, prev, &mut tiles)
-                {
-                    let _ = drain_in_flight(
-                        &self.commit_rgba8_readback_bufs,
-                        gpu_pool,
-                        cur,
-                        &mut tiles,
-                    );
-                    // Evict any earlier chunk tiles written to VRAM so CPU & VRAM stay in sync.
-                    gpu_pool.invalidate_layer(doc_id, layer_id);
-                    return Err(err);
+                let ready = Arc::new(AtomicBool::new(false));
+                let result: Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>> =
+                    Arc::new(Mutex::new(None));
+                let ready_cb = Arc::clone(&ready);
+                let result_cb = Arc::clone(&result);
+                staging.slice(0..total_readback_bytes).map_async(
+                    wgpu::MapMode::Read,
+                    move |res| {
+                        *result_cb.lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                        ready_cb.store(true, std::sync::atomic::Ordering::Release);
+                    },
+                );
+
+                // Group bookkeeping: chunks of one commit drain together.
+                let same_commit = self
+                    .wasm_commit_groups
+                    .back()
+                    .is_some_and(|g| g.commit_id == self.last_wasm_commit_id);
+                if same_commit {
+                    self.wasm_commit_groups.back_mut().unwrap().remaining += 1;
+                } else {
+                    self.wasm_commit_groups.push_back(WasmCommitGroup {
+                        commit_id: self.last_wasm_commit_id,
+                        remaining: 1,
+                        tiles: Vec::new(),
+                        err: None,
+                    });
                 }
+                self.pending_wasm_chunks.push_back(PendingWasmChunk {
+                    commit_id: self.last_wasm_commit_id,
+                    doc_key,
+                    layer_key,
+                    staging,
+                    total_readback_bytes,
+                    ready,
+                    result,
+                    resolved_jobs,
+                    chunk_pins,
+                    compact_solid_tiles,
+                    tile_bytes,
+                });
+                self.wasm_last_commit_submitted = true;
+                continue;
             }
-            prev_in_flight = Some(cur);
+
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let rb_idx = self.commit_rb_idx;
+                self.commit_rb_idx ^= 1;
+                let readback_buf = &self.commit_rgba8_readback_bufs[rb_idx];
+
+                encoder.copy_buffer_to_buffer(
+                    &self.commit_rgba8_storage_buf,
+                    0,
+                    readback_buf,
+                    0,
+                    total_readback_bytes,
+                );
+
+                let sub_idx = queue.submit(Some(encoder.finish()));
+
+                // Kick off async map immediately, then drain previous chunk while GPU runs this one!
+                let slice = readback_buf.slice(0..total_readback_bytes);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Read, move |res| {
+                    let _ = tx.send(res);
+                });
+                let cur = InFlightStampCommit {
+                    rb_idx,
+                    sub_idx,
+                    total_readback_bytes,
+                    rx,
+                    resolved_jobs,
+                    chunk_pins,
+                };
+                if let Some(prev) = prev_in_flight.take() {
+                    if let Err(err) =
+                        drain_in_flight(&self.commit_rgba8_readback_bufs, gpu_pool, prev, &mut tiles)
+                    {
+                        let _ = drain_in_flight(
+                            &self.commit_rgba8_readback_bufs,
+                            gpu_pool,
+                            cur,
+                            &mut tiles,
+                        );
+                        // Evict any earlier chunk tiles written to VRAM so CPU & VRAM stay in sync.
+                        gpu_pool.invalidate_layer(doc_id, layer_id);
+                        return Err(err);
+                    }
+                }
+                prev_in_flight = Some(cur);
+            }
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(last) = prev_in_flight {
             if let Err(err) =
                 drain_in_flight(&self.commit_rgba8_readback_bufs, gpu_pool, last, &mut tiles)
@@ -4609,6 +4809,146 @@ impl GpuBrushEngine {
             tiles,
             dirty_rect: clamped_dirty,
         })
+    }
+
+    /// WASM (TASK-207): true when the most recent `commit_to_layer_pool_with_selection`
+    /// call actually submitted GPU work. The engine checks this right after the commit to
+    /// decide whether to defer its Step B/C (pairing with [`Self::last_wasm_commit_id`]).
+    #[cfg(target_arch = "wasm32")]
+    pub fn wasm_last_commit_submitted(&self) -> bool {
+        self.wasm_last_commit_submitted
+    }
+
+    /// WASM (TASK-207): commit id assigned by the most recent commit call.
+    #[cfg(target_arch = "wasm32")]
+    pub fn last_wasm_commit_id(&self) -> u64 {
+        self.last_wasm_commit_id
+    }
+
+    /// WASM (TASK-207): true while commit chunks await their async readback.
+    #[cfg(target_arch = "wasm32")]
+    pub fn wasm_chunks_pending(&self) -> bool {
+        !self.pending_wasm_chunks.is_empty()
+    }
+
+    /// WASM (TASK-207): true when an earlier (not-yet-drained) commit for
+    /// `(doc_key, layer_key)` already touched `coord` — its atlas slot holds fresher
+    /// pixels than the CPU copy, so the commit loop must not re-upload stale CPU bytes.
+    #[cfg(target_arch = "wasm32")]
+    fn wasm_pending_commit_covers(&self, doc_key: u32, layer_key: u32, coord: TileCoord) -> bool {
+        self.pending_wasm_chunks.iter().any(|ch| {
+            ch.doc_key == doc_key
+                && ch.layer_key == layer_key
+                && ch.resolved_jobs
+                    .iter()
+                    .any(|&(c, _, _, _, _)| c == coord)
+        })
+    }
+
+    /// WASM (TASK-207): drains every commit chunk whose `map_async` callback has already
+    /// fired. Never blocks: chunks that are not ready stay queued for a later frame
+    /// (submissions execute in order, so a later chunk cannot be ready before an earlier
+    /// one). Returns one entry per fully drained commit — a commit is emitted only once
+    /// ALL its chunks drained, so the engine always receives whole strokes.
+    #[cfg(target_arch = "wasm32")]
+    pub fn drain_ready_wasm_chunks(
+        &mut self,
+        gpu_pool: &mut GpuTilePool,
+    ) -> Vec<(u64, Result<Vec<(TileCoord, Vec<u8>, u64)>, String>)> {
+        let mut out: Vec<(u64, Result<Vec<(TileCoord, Vec<u8>, u64)>, String>)> = Vec::new();
+        while let Some(front) = self.pending_wasm_chunks.front() {
+            if !front.ready.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            let chunk = self
+                .pending_wasm_chunks
+                .pop_front()
+                .expect("front chunk just checked");
+            let commit_id = chunk.commit_id;
+            let group_idx = self
+                .wasm_commit_groups
+                .iter()
+                .position(|g| g.commit_id == commit_id);
+            let map_res = chunk
+                .result
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .expect("ready flag set implies the map result was recorded");
+            let mut group_err: Option<String> = None;
+            match map_res {
+                Ok(()) => {
+                    let slice = chunk.staging.slice(0..chunk.total_readback_bytes);
+                    match slice.get_mapped_range() {
+                        Ok(mapped) => {
+                            for (i, &(coord, _, _, _, new_ver)) in
+                                chunk.resolved_jobs.iter().enumerate()
+                            {
+                                let start = i * chunk.tile_bytes;
+                                let src = &mapped[start..start + chunk.tile_bytes];
+                                let bytes = match chunk
+                                    .compact_solid_tiles
+                                    .then(|| crate::tiles::uniform_rgba8_pixel(src))
+                                    .flatten()
+                                {
+                                    Some(px) => px.to_vec(),
+                                    None => src.to_vec(),
+                                };
+                                if let Some(gi) = group_idx {
+                                    self.wasm_commit_groups[gi]
+                                        .tiles
+                                        .push((coord, bytes, new_ver));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            group_err =
+                                Some(format!("GPU tile commit get_mapped_range failed: {e}"));
+                        }
+                    }
+                    chunk.staging.unmap();
+                }
+                Err(e) => {
+                    group_err = Some(format!("GPU tile commit readback failed: {e}"));
+                }
+            }
+            // Release the chunk's atlas pins (the native path unpins inside drain_in_flight).
+            for s in chunk.chunk_pins {
+                gpu_pool.unpin_slot(s);
+            }
+            chunk.staging.destroy();
+
+            // Fold the chunk into its commit group; emit the group once it is complete.
+            if let Some(gi) = group_idx {
+                {
+                    let g = &mut self.wasm_commit_groups[gi];
+                    g.remaining = g.remaining.saturating_sub(1);
+                    if let Some(err) = group_err {
+                        if g.err.is_none() {
+                            g.err = Some(err);
+                        }
+                    }
+                }
+                let front_complete = self
+                    .wasm_commit_groups
+                    .front()
+                    .map_or(false, |fg| fg.commit_id == commit_id && fg.remaining == 0);
+                if front_complete {
+                    let g = self
+                        .wasm_commit_groups
+                        .pop_front()
+                        .expect("front group just checked");
+                    out.push((
+                        g.commit_id,
+                        match g.err {
+                            Some(err) => Err(err),
+                            None => Ok(g.tiles),
+                        },
+                    ));
+                }
+            }
+        }
+        out
     }
 
     /// Reads back touched sparse GPU stroke tiles' alpha channel (`Vec<u8>` per `256×256` tile)

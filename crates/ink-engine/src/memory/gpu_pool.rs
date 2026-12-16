@@ -2515,6 +2515,7 @@ impl GpuTilePool {
     /// allocated double-buffered 4 MiB reusable `MAP_WRITE | COPY_SRC` staging ring (16 tiles per
     /// chunk), completely eliminating transient `CreateCommittedResource` D3D12 staging allocations
     /// on Intel Iris Xe UMA GPUs!
+    #[cfg_attr(target_arch = "wasm32", allow(unreachable_code))]
     pub fn upload_rgba8_batch(
         &mut self,
         device: &wgpu::Device,
@@ -2526,6 +2527,19 @@ impl GpuTilePool {
         }
         if jobs.len() == 1 {
             Self::write_rgba8_slice(&self.color_atlas().texture, queue, jobs[0].0, jobs[0].1);
+            return;
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            // WebGPU: `queue.write_texture` uploads straight through (wgpu stages the bytes
+            // internally). The `MAP_WRITE` staging ring below needs `map_async` plus a
+            // blocking `rx.recv()` wait — neither exists on single-threaded wasm32.
+            let _ = device;
+            let tex = &self.color_atlas().texture;
+            for &(slot, data) in jobs {
+                Self::write_rgba8_slice(tex, queue, slot, data);
+            }
             return;
         }
 

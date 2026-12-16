@@ -5,8 +5,12 @@
 //! Every readback goes through [`wait_for_buffer_map`] instead, which gives up after
 //! [`GPU_MAP_TIMEOUT`] and returns an `Err` the caller can recover from.
 
-use std::sync::mpsc::{Receiver, TryRecvError};
-use std::time::{Duration, Instant};
+use std::sync::mpsc::Receiver;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc::TryRecvError;
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 /// Upper bound for one readback. Windows TDR resets a hung GPU after ~2 s, so anything
 /// past this is a lost device, not a slow one.
@@ -99,6 +103,21 @@ fn wait_inner(
     rx: &MapReceiver,
     what: &str,
 ) -> Result<(), String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // WASM is single-threaded: `std::thread::sleep` and a blocking `rx` drain cannot
+        // exist there. Reaching this function means a readback wait leaked onto the WASM
+        // path — the commit must go through the non-blocking `map_async` state machine
+        // (`GpuBrushEngine::pending_wasm_chunks` + `EngineCore::poll_pending_wasm_commits`)
+        // instead. Fail loudly instead of panicking inside std with "can't sleep".
+        let _ = (device, submission, rx, what);
+        panic!(
+            "gpu_sync: blocking buffer-map wait ({what}) is not allowed on wasm32 — \
+             use the async commit readback state machine"
+        );
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
     let deadline = Instant::now() + GPU_MAP_TIMEOUT;
     device
         .poll(wgpu::PollType::Wait {
@@ -124,6 +143,7 @@ fn wait_inner(
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
+    }
     }
 }
 

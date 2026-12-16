@@ -116,9 +116,15 @@ export function shouldRejectTouchDrawingStroke(params: {
   contactWidth?: number;
   contactHeight?: number;
   isMultiTouchActive?: boolean;
+  stylusOnlyDrawing?: boolean;
 }): boolean {
   if (params.pointerType !== 'touch') return false;
   if (params.isMultiTouchActive) return true;
+  // TASK-198 (Android): Settings "Stylus-only drawing" is the hard gate —
+  // single-finger drawing is rejected outright regardless of palm mode.
+  // Two-finger gestures never reach this drawing path (multi-touch handled
+  // as navigation above), and finger UI taps target non-canvas elements.
+  if (params.stylusOnlyDrawing) return true;
   const mode = params.mode ?? getPalmRejectionMode();
   if (mode === 'off') return false;
   if (mode === 'pen-only') return true;
@@ -1726,6 +1732,9 @@ export function useCanvasPointerHandlers({
           contactWidth: e.width,
           contactHeight: e.height,
           isMultiTouchActive: multiTouchActive,
+          stylusOnlyDrawing: Boolean(
+            useUiStore.getState().appSettings?.stylusOnlyDrawing
+          ),
         })
       ) {
         // Do not keep a rejected palm touch in `activeTouchIdsRef` (tablets frequently omit pointerup for rejected palms)

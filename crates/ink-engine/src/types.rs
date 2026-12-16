@@ -631,7 +631,9 @@ pub type Rgba8ImageReply = crossbeam_channel::Sender<Result<(u32, u32, Vec<u8>),
 pub type ViewportFrameReply = crossbeam_channel::Sender<Result<(u32, u32, Vec<u8>), String>>;
 
 /// Typed control commands sent from the host UI/window layer into `ink-engine`.
-#[derive(Debug, Clone)]
+///
+/// No `Debug` derive: `AttachSurface` embeds a `SurfaceTarget` (raw handles, no `Debug`).
+#[derive(Clone)]
 pub enum EngineCommand {
     /// Updates the physical pixel cutout rect and effective DPI of the canvas viewport.
     SetViewport(ViewportRect),
@@ -747,6 +749,24 @@ pub enum EngineCommand {
     /// Requests a lightweight non-reconfiguring repaint of the current swapchain (e.g. on
     /// window reactivation) without calling `ResizeBuffers`.
     RequestRepaint,
+    /// Drops the live swapchain surface WITHOUT stopping the engine thread or losing the
+    /// document/history/GPU tile state (Android `SurfaceView` destroyed: app backgrounded,
+    /// screen off, rotation). The loop parks in a paused state — no presenting, no
+    /// busy-spin — until `AttachSurface`. The host must reply via `done` only after the
+    /// render thread has dropped the `wgpu::Surface` (so it may safely release its window
+    /// reference). Idempotent: detaching an already-detached engine is a no-op success.
+    DetachSurface {
+        done: crossbeam_channel::Sender<Result<(), String>>,
+    },
+    /// Creates a fresh swapchain surface on the given target and resumes presenting,
+    /// preserving the document/history/GPU state kept across `DetachSurface`. Reuses the
+    /// device-rebuild seam (`GpuRenderer::new_with_options` +
+    /// `surface_target_for_recovery` bookkeeping) instead of respawning the thread.
+    /// `done` replies `Ok(())` once the new surface is configured at the current viewport.
+    AttachSurface {
+        target: SurfaceTarget,
+        done: crossbeam_channel::Sender<Result<(), String>>,
+    },
     /// Commits any active native stroke, ends any active camera navigation gesture, clears
     /// stale stashed input events, and hides the live brush cursor (e.g. on host window
     /// deactivation / focus loss so returning to the app never resumes a wedged pen/nav state).
@@ -879,6 +899,12 @@ pub struct EngineDiagnostics {
     pub sync_readback_ms: f32,
     #[serde(default)]
     pub dropped_events: u64,
+    /// B: samples drained by EngineCore (for WASM debugging)
+    #[serde(default)]
+    pub samples_drained: u64,
+    /// D: compute shader dispatches (for WASM debugging)
+    #[serde(default)]
+    pub compute_dispatches: u64,
     /// Why the most recent device-lost recovery happened (wgpu error, D3D12 removed reason,
     /// or a caught render-loop panic). Empty until the first recovery.
     #[serde(default)]
@@ -917,6 +943,8 @@ impl Default for EngineDiagnostics {
             total_allocated_vram_bytes: 0,
             sync_readback_ms: 0.0,
             dropped_events: 0,
+            samples_drained: 0,
+            compute_dispatches: 0,
             last_device_lost_reason: String::new(),
         }
     }
@@ -1044,6 +1072,25 @@ pub enum CompositionCommitStatus {
     Lost,
 }
 
+/// WASM: a leaked `HtmlCanvasElement` wrapper that is `Send + Sync` on a single-threaded
+/// WASM runtime. Replaces the raw `canvas_ptr: usize` + transmute approach to prevent
+/// Use-After-Free across `.await` points and clear provenance warnings.
+#[cfg(target_arch = "wasm32")]
+pub struct WasmCanvas(pub web_sys::HtmlCanvasElement);
+
+#[cfg(target_arch = "wasm32")]
+unsafe impl Send for WasmCanvas {}
+
+#[cfg(target_arch = "wasm32")]
+unsafe impl Sync for WasmCanvas {}
+
+#[cfg(target_arch = "wasm32")]
+impl Clone for WasmCanvas {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
 /// Raw GPU surface target accepted by `ink-engine` without depending on Tauri/wry/WinUI.
 #[derive(Clone)]
 pub enum SurfaceTarget {
@@ -1083,6 +1130,43 @@ pub enum SurfaceTarget {
     #[cfg(target_os = "linux")]
     RawWindow {
         handles: LinuxRawSurfaceHandles,
+        on_resize: Arc<dyn Fn(u32, u32) + Send + Sync>,
+    },
+    /// Android: the host's `ANativeWindow*` (from its `SurfaceView`/`Surface`).
+    /// The GPU renderer creates its Vulkan swapchain on it; Android needs no
+    /// display handle. Mirrors the Linux `RawWindow` seam: raw pointers are
+    /// stored as integers so the target stays `Send + Sync`.
+    ///
+    /// # Safety Contract
+    /// - `native_window` must stay valid until `EngineHandle::shutdown()` has
+    ///   joined the render thread. The host retains one `ANativeWindow_acquire`
+    ///   reference for exactly that span and releases it afterwards; it must
+    ///   never create a second Vulkan surface on the same window (Android
+    ///   allows only one: `ERROR_NATIVE_WINDOW_IN_USE_KHR`).
+    /// - `on_resize(width_px, height_px)` runs on the render thread after the
+    ///   output buffers took a new size and BEFORE the first present at that
+    ///   size (same contract as the Linux `RawWindow` callback).
+    /// - Surface invalidation (app switch, screen off, rotation) is signalled
+    ///   by the host dropping its window reference and either (a) shutting the
+    ///   engine down or (b) re-spawning with the fresh window. In-engine
+    ///   `surfaceChanged` resizes go through `EngineCommand::SetViewport`.
+    #[cfg(target_os = "android")]
+    AndroidNdk {
+        native_window: usize,
+        on_resize: Arc<dyn Fn(u32, u32) + Send + Sync>,
+    },
+    /// WASM: the host's `<canvas>` element wrapped in `WasmCanvas` (a `Send + Sync`
+    /// wrapper around `HtmlCanvasElement`). The GPU renderer creates a WebGPU
+    /// swapchain on it via `wgpu::SurfaceTarget::Canvas`.
+    ///
+    /// # Safety Contract
+    /// - The canvas must stay alive until the engine is shut down. The WASM host
+    ///   owns the canvas in a thread-local registry.
+    /// - `on_resize(width_px, height_px)` runs after `surface.configure()` at the new
+    ///   size (same contract as Linux/Android).
+    #[cfg(target_arch = "wasm32")]
+    Canvas {
+        canvas: WasmCanvas,
         on_resize: Arc<dyn Fn(u32, u32) + Send + Sync>,
     },
     /// Linux X11 (and fallback): the engine renders offscreen and hands every finished frame to
@@ -1169,6 +1253,10 @@ impl SurfaceTarget {
             Self::Headless { .. } => false,
             #[cfg(target_os = "linux")]
             Self::RawWindow { .. } | Self::ExternalFrame { .. } => true,
+            #[cfg(target_os = "android")]
+            Self::AndroidNdk { .. } => true,
+            #[cfg(target_arch = "wasm32")]
+            Self::Canvas { .. } => true,
         }
     }
 

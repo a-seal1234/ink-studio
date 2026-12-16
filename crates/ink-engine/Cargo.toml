@@ -18,7 +18,14 @@ rayon = "1.10"
 rtrb = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl"] }
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl", "webgpu", "fragile-send-sync-non-atomic-wasm"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl", "webgpu"] }
+web-time = "1"
+web-sys = { version = "0.3", features = ["HtmlCanvasElement", "console"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # GPU backend per OS: DX12 on Windows, Vulkan on Linux. Never enable `gles`: the brush shaders
@@ -41,6 +48,13 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Performance",
     "Win32_System_Threading",
 ] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# TASK-197: Vulkan on Android (Adreno). Same rationale as Linux below:
+# never `gles` (brush shaders need 32 sampled textures per stage).
+wgpu = { version = "30", default-features = false, features = ["vulkan"] }
+ash = "0.38"
+libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wgpu = { version = "30", default-features = false, features = ["vulkan"] }

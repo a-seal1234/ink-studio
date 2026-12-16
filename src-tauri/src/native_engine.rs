@@ -3215,7 +3215,7 @@ mod win_host {
     }
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
 mod win_host {
     use super::*;
     pub fn init_for_main_window<F>(
@@ -3380,7 +3380,7 @@ mod win_host {
     pub fn remote_drafts_clear() {}
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 #[allow(unused_imports)]
 pub use win_host::{
     barrier_flush_active_stroke, clean_dirty_brush, clear_canvas, clear_tool_preview,
@@ -3431,6 +3431,32 @@ pub use linux_host::{
     set_display_config, set_document, set_full_brush, set_mask_mode, set_occluded_rects,
     set_policy, set_pressure_curve, set_rulers, set_stabilizer_mode, set_symmetry_ruler,
     set_tool_preview_rgba8, set_viewport, set_vram_budget, shutdown, sync_active_document,
+    transform_begin, transform_cancel, transform_commit, transform_switch_mode, transform_update,
+    upload_brush_texture,
+};
+
+#[cfg(target_os = "android")]
+#[path = "android_host/mod.rs"]
+mod android_host;
+
+#[cfg(target_os = "android")]
+#[allow(unused_imports)]
+pub use android_host::{
+    barrier_flush_active_stroke, clean_dirty_brush, clear_canvas, clear_tool_preview,
+    current_sample_twist, cutout_origin_phys, ANDROID_WININK_PRODUCER,
+    flush_gpu_pool, get_diagnostics, gpu_pool_stats, init_for_main_window,
+    invalidate_compositor_cache, invalidate_document, is_active, is_stroke_active, liquify_begin, liquify_cancel,
+    liquify_commit, liquify_step, notify_window_activated, notify_window_shown,
+    remote_drafts_clear, remote_layer_dispose, remote_strokes_handoff,
+    remote_peer_dispose,
+    remote_stroke_chunk, remote_stroke_dispose, remote_stroke_finish, remote_stroke_start,
+    render_brush_preview, render_document_flattened, render_layer_thumbnail_gpu,
+    render_scratchpad_preview, retouch_session, set_appearance, set_brush, set_camera,
+    set_collab_points_enabled, set_cursor, set_cursor_pro_options, set_cursor_shape,
+    set_display_config, set_document, set_full_brush, set_mask_mode, set_occluded_rects,
+    set_policy, set_pressure_curve, set_rulers, set_stabilizer_mode, set_symmetry_ruler,
+    set_tool_preview_rgba8, set_stylus_only, set_viewport, set_vram_budget, shutdown,
+    sync_active_document,
     transform_begin, transform_cancel, transform_commit, transform_switch_mode, transform_update,
     upload_brush_texture,
 };

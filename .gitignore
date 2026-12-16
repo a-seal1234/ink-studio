@@ -36,6 +36,11 @@ dist-ssr
 # Rust Cargo workspace build artifacts
 /target
 
+# wasm-pack build output + E2E screenshots (TASK-207 spike; regenerable via `wasm-pack build`)
+crates/ink-wasm-spike/pkg/
+
+# Tauri generated Android build artifacts (regenerable via `tauri android build`)
+/src-tauri/gen/
 
 # DXC shader compiler staged from the Windows SDK by src-tauri/build.rs
 /src-tauri/dxc/

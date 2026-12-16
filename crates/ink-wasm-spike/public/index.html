@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ink Studio WASM Spike</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { background: #1a1a2e; display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 100vh; font-family: system-ui, sans-serif; color: #eee; }
+    #canvas { border: 2px solid #333; border-radius: 8px; cursor: crosshair; touch-action: none; background: #fff; }
+    #hud { position: fixed; top: 10px; left: 10px; background: rgba(0,0,0,0.8); padding: 12px 16px; border-radius: 8px; font-size: 13px; line-height: 1.6; font-family: monospace; }
+    #status { position: fixed; bottom: 10px; left: 50%; transform: translateX(-50%); background: rgba(0,0,0,0.7); padding: 8px 16px; border-radius: 20px; font-size: 14px; }
+    .ok { color: #4ade80; }
+    .err { color: #f87171; }
+  </style>
+</head>
+<body>
+  <canvas id="canvas" width="800" height="600"></canvas>
+  <div id="hud">Loading WASM...</div>
+  <div id="status">Initializing WebGPU...</div>
+
+  <script type="module">
+    import init, { SpikeRenderer } from './pkg/ink_wasm_spike.js';
+
+    const canvas = document.getElementById('canvas');
+    const hud = document.getElementById('hud');
+    const status = document.getElementById('status');
+    let frameCount = 0;
+    let lastFrameTime = 0;
+    let drawing = false;
+
+    async function main() {
+      try {
+        await init();
+
+        // Initialize the renderer with the canvas.
+        await SpikeRenderer.init(canvas);
+
+        const adapterName = SpikeRenderer.get_adapter_name();
+        const maxTex = SpikeRenderer.get_max_sampled_textures();
+
+        hud.innerHTML = `
+          <b>GPU:</b> ${adapterName}<br>
+          <b>maxSampledTextures:</b> ${maxTex}<br>
+          <b>Frame time:</b> <span id="ft">-</span> ms<br>
+          <b>WASM memory:</b> <span id="mem">-</span> MB
+        `;
+        status.textContent = 'Ready — draw with pen/finger!';
+        status.classList.add('ok');
+
+        // Start the render loop.
+        function loop() {
+          const t0 = performance.now();
+          SpikeRenderer.tick();
+          const dt = performance.now() - t0;
+          frameCount++;
+          if (frameCount % 10 === 0) {
+            const ftEl = document.getElementById('ft');
+            const memEl = document.getElementById('mem');
+            if (ftEl) ftEl.textContent = dt.toFixed(2);
+            if (memEl) memEl.textContent = (wasm.memory.buffer.byteLength / 1048576).toFixed(1);
+          }
+          requestAnimationFrame(loop);
+        }
+        requestAnimationFrame(loop);
+
+      } catch (e) {
+        status.textContent = `ERROR: ${e}`;
+        status.classList.add('err');
+        hud.innerHTML = `<span class="err">${e}</span>`;
+        console.error(e);
+      }
+    }
+
+    // Pointer events → WASM.
+    function getPressure(e) {
+      if (e.pressure > 0 && e.pressure <= 1) return e.pressure;
+      return 0.5; // finger / mouse fallback
+    }
+    function getTilt(e) {
+      if (e.tiltX !== undefined && e.tiltX !== null) return (e.tiltX / 90);
+      return 0;
+    }
+
+    canvas.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      drawing = true;
+      canvas.setPointerCapture(e.pointerId);
+      const rect = canvas.getBoundingClientRect();
+      const x = (e.clientX - rect.left) * (canvas.width / rect.width);
+      const y = (e.clientY - rect.top) * (canvas.height / rect.height);
+      SpikeRenderer.pointer_down(x, y, getPressure(e), getTilt(e));
+    });
+
+    canvas.addEventListener('pointermove', (e) => {
+      if (!drawing) return;
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const x = (e.clientX - rect.left) * (canvas.width / rect.width);
+      const y = (e.clientY - rect.top) * (canvas.height / rect.height);
+      SpikeRenderer.pointer_move(x, y, getPressure(e), getTilt(e));
+    });
+
+    canvas.addEventListener('pointerup', (e) => {
+      drawing = false;
+      SpikeRenderer.pointer_up();
+    });
+
+    canvas.addEventListener('pointercancel', () => {
+      drawing = false;
+      SpikeRenderer.pointer_up();
+    });
+
+    main();
+  </script>
+</body>
+</html>

@@ -9,6 +9,9 @@
 
 use super::*;
 use crate::stroke::CubicBezierSegment;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 /// Points emitted per chunk at most before a forced send.
@@ -28,7 +31,7 @@ pub(super) struct CollabLiveStroke {
     pub last_emit: Instant,
 }
 
-impl EngineThreadState {
+impl EngineCore {
     /// Opens the live stream for the stroke that was just begun. `first_point` is the
     /// stabilized initial point when the pipeline produced one already.
     pub(super) fn begin_collab_live_stroke(

@@ -610,6 +610,8 @@ const EVENT_AUTO_CREATED_CEL = 'native-engine://auto-created-cel';
 const EVENT_VIEWPORT_INVALIDATED = 'native-engine://viewport-invalidated';
 const EVENT_DEVICE_RECOVERED = 'native-engine://device-recovered';
 const EVENT_READY = 'native-engine://ready';
+const EVENT_STYLUS_GESTURE = 'native-engine://stylus-gesture';
+const EVENT_STYLUS_ROTATION = 'native-engine://stylus-rotation';
 
 // Cross-worker studio DOM event & storage contracts
 export const OCCLUDERS_DIRTY_EVENT = 'ink:occluders-dirty';
@@ -1169,6 +1171,15 @@ export function setNativeViewport(rect: NativeViewportRect): Promise<void> {
     dpr: rect.dpr,
     visible: rect.visible,
   });
+}
+
+/**
+ * TASK-198: forwards the Settings `Stylus-only drawing` switch to the
+ * Android host (Kotlin dispatchTouchEvent flag + Rust ring guard). No-op
+ * outside the native runtime; Rust defaults to stylus-only on Android.
+ */
+export function setNativeStylusOnly(enabled: boolean): Promise<void> {
+  return invokeFireAndForget('native_engine_set_stylus_only', { enabled });
 }
 
 /**
@@ -3163,6 +3174,30 @@ export function subscribeNativeCollabLiveStrokeCancel(
   cb: (ev: NativeCollabLiveStrokeCancelEvent) => void
 ): () => void {
   return subscribeTauriEvent<NativeCollabLiveStrokeCancelEvent>(EVENT_COLLAB_LIVE_STROKE_CANCEL, cb);
+}
+
+/** TASK-200: Xiaomi Focus Pen Pro vendor gesture (194 squeeze / 195 double-press / 196 slide-up / 197 slide-down). */
+export interface NativeStylusGestureEvent {
+  keyCode: number;
+  action: number;
+  repeatCount: number;
+}
+
+export function subscribeNativeStylusGesture(
+  cb: (ev: NativeStylusGestureEvent) => void
+): () => void {
+  return subscribeTauriEvent<NativeStylusGestureEvent>(EVENT_STYLUS_GESTURE, cb);
+}
+
+/** TASK-200: barrel roll in degrees (-180..180) from the vendor posture stream. */
+export interface NativeStylusRotationEvent {
+  degrees: number;
+}
+
+export function subscribeNativeStylusRotation(
+  cb: (ev: NativeStylusRotationEvent) => void
+): () => void {
+  return subscribeTauriEvent<NativeStylusRotationEvent>(EVENT_STYLUS_ROTATION, cb);
 }
 
 /** Document pixels changed without a local stroke / history entry (e.g. collaborators' tiles). */

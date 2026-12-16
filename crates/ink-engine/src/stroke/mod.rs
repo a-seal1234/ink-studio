@@ -31,8 +31,9 @@ pub use rulers::{
     SymmetryMode, SymmetryRulerConfig, TransformedSymmetryPoint, VanishingPoint,
 };
 pub use spline::{
-    centripetal_catmull_rom_to_bezier, generate_provisional_segment, polyline_to_bezier_segments,
-    ArcLengthResampler, ArcLengthTable, CubicBezierSegment, ResampledPoint, SplineGenerator,
+    centripetal_catmull_rom_to_bezier, generate_provisional_segment, interpolate_angle_deg_wrap,
+    polyline_to_bezier_segments, ArcLengthResampler, ArcLengthTable, CubicBezierSegment,
+    ResampledPoint, SplineGenerator,
 };
 pub use stabilizer::{
     apply_csp_post_correction, CornerConvergencePlan, InputStabilizer, OneEuroAxis,

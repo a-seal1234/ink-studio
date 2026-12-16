@@ -11,7 +11,13 @@
 
 /// Pages per pool. The stroke post pass binds two paged pools plus a paper texture, so the device
 /// must expose at least [`STROKE_POOL_MIN_SAMPLED_TEXTURES`] sampled textures per stage.
+///
+/// WASM: WebGPU spec minimum is 16 sampled textures per stage; 7 pages × 2 pools + 2 = 16.
+/// Native: 15 pages × 2 pools + 2 = 32 (D3D12 resource binding tier 1 guarantees ≥ 128).
+#[cfg(not(target_arch = "wasm32"))]
 pub const STROKE_POOL_PAGES: usize = 15;
+#[cfg(target_arch = "wasm32")]
+pub const STROKE_POOL_PAGES: usize = 7;
 pub const STROKE_PAGE_SHIFT: u32 = 8;
 /// Largest page (128 MiB of `Rgba16Float`); also fits the 256-layer WebGPU default limit.
 pub const STROKE_PAGE_MAX_LAYERS: u32 = 1 << STROKE_PAGE_SHIFT;

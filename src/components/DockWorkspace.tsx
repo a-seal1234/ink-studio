@@ -32,6 +32,7 @@ import {
   PinOff,
   Minus,
   Keyboard,
+  Focus,
 } from 'lucide-react';
 import { CanvasColorMode, CspBrush } from '../types/editor';
 import { ThemePreset } from '../types/settings';
@@ -3335,6 +3336,28 @@ export const DockWorkspace: React.FC<DockWorkspaceProps> = React.memo(({
 
           {/* Floating Quick-Access Brush Panel (stays accessible in Focus Mode when keepQuickBrushPanel is on) */}
           <QuickBrushPanel customBrushes={customBrushes} />
+
+          {/* TASK-197: tablet floating enter-focus button (Android only). The
+              desktop header toggle exists already; tablets have no Tab key,
+              so this corner pill is the discoverable entry point. Hidden
+              while already in Focus Mode (exit pill lives in the overlay). */}
+          {!palettesHidden &&
+            typeof navigator !== 'undefined' &&
+            /Android/i.test(navigator.userAgent) && (
+              <button
+                type="button"
+                data-testid="tablet-enter-focus-btn"
+                data-native-occluder="true"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={() => workspaceStoreActions.setPalettesHidden(true)}
+                title={t('Focus Mode')}
+                aria-label={t('Focus Mode')}
+                className="absolute left-3 bottom-3 z-45 h-11 px-3.5 rounded-full bg-ui-elevated/90 border border-ui-default shadow-ui-floating flex items-center gap-2 text-ui-primary cursor-pointer active:bg-ui-control-hover"
+              >
+                <Focus className="w-4 h-4 text-ui-accent shrink-0" />
+                <span className="text-xs font-medium whitespace-nowrap">{t('Focus')}</span>
+              </button>
+            )}
 
           {/* Artist-First Focus Mode Floating Micro-HUD Overlay (zero overhead in normal mode) */}
           <FocusModeOverlay

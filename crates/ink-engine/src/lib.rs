@@ -88,7 +88,7 @@ pub use document::{
     DocumentId, DocumentManager, DocumentMetaSnapshot, ExpressionColor, LayerColorLabel, LayerId,
     LayerNode, LayerNodeMeta, LayerPropsPatch, LayerType, ToneDensityType, ToneDotShape,
 };
-pub use engine::{EngineConfig, EngineHandle, EnginePerfSnapshot, EnginePerfStages};
+pub use engine::{EngineConfig, EngineCore, EngineHandle, EnginePerfSnapshot, EnginePerfStages};
 pub use history::{
     AppliedHistoryChange, CanvasResizeDelta, HistoryEntry, HistoryItemMeta, HistoryStack,
     HistoryStateSnapshot, LayerTreeMutation, SelectiveUndoOutcome,
@@ -129,6 +129,8 @@ pub use types::{
     NativeNavGesture, NativeToolKind, ScratchpadStrokeInput, ScratchpadStrokePoint, SurfaceTarget,
     ThumbnailUpdate, UiRect, ViewportRect, WheelNavMode,
 };
+#[cfg(target_arch = "wasm32")]
+pub use types::WasmCanvas;
 #[cfg(target_os = "linux")]
 pub use types::{
     ExternalFrame, ExternalFrameSink, FrameDirtyRect, LinuxRawSurfaceHandles, ViewportFrameReply,

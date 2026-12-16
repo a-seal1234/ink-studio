@@ -29,7 +29,15 @@ pub fn has_available_physical_memory(bytes: u64) -> bool {
     }
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+/// WASM: no OS RAM query exists. Assume a conservative fixed budget (256 MB) so the engine
+/// never over-allocates tile pools in a browser tab (Safari Jetsam kills at ~1.5 GB total).
+#[cfg(target_arch = "wasm32")]
+pub fn has_available_physical_memory(bytes: u64) -> bool {
+    const WASM_ASSUMED_AVAILABLE_BYTES: u64 = 256 * 1024 * 1024;
+    bytes <= WASM_ASSUMED_AVAILABLE_BYTES
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_arch = "wasm32")))]
 pub fn has_available_physical_memory(_bytes: u64) -> bool {
     true
 }

@@ -1567,6 +1567,21 @@ impl StrokeDabEmitter {
                 r_ang_jitter,
             ) + extra_angle_rad;
 
+            // TASK-206 proof: in Twist mode the dab angle MUST track
+            // pt.twist. Log throttled so "twist frozen" is provable at
+            // the dab itself, not inferred from delivery logs.
+            if self.config.custom_tip_angle_dynamics == CspAngleDynamicsMode::Twist {
+                static TWIST_DAB_COUNT: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let m = TWIST_DAB_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if m == 1 || m % 120 == 0 {
+                    eprintln!(
+                        "[ink-engine] Twist dab #{m} pt_twist={:.2} angle_rad={:.4} base={}",
+                        pt.twist, angle_rad, self.config.custom_tip_angle
+                    );
+                }
+            }
+
             let sub_idx = select_sub_tip_index(
                 self.tip_count,
                 self.config.sub_tip_order,

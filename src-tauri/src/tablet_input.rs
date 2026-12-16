@@ -6530,7 +6530,156 @@ mod linux_impl {
     }
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(target_os = "android")]
+mod android_impl {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static ANDROID_ATTACHED: AtomicBool = AtomicBool::new(false);
+
+    pub fn start(
+        _window: &tauri::WebviewWindow,
+        _mode: &str,
+        _channel: Channel<InvokeResponseBody>,
+    ) -> Result<TabletStatus, String> {
+        Ok(get_status())
+    }
+
+    pub fn stop() {}
+
+    pub fn get_status() -> TabletStatus {
+        TabletStatus {
+            active: ANDROID_ATTACHED.load(Ordering::Acquire),
+            backend: "android-winink".to_string(),
+            wintab_available: false,
+            windows_ink_available: ANDROID_ATTACHED.load(Ordering::Acquire),
+            device_name: Some("Android stylus (MotionEvent)".to_string()),
+            max_pressure: 1024,
+        }
+    }
+
+    pub fn push_webview_pen_samples(samples: &[WebviewPenSample]) -> bool {
+        // TASK-204: real Android bridge (was a stub returning false, which
+        // discarded every WebView pen sample incl. hover). There is no
+        // competing WinTab/Win32 source on Android, so arbitration is
+        // minimal: hover(0)/leave(4) always forward (preview); contact
+        // (1/2/3) forwards as the fallback path for when the WebView got
+        // the pen (Kotlin released it — non-fast-path tools, or activation
+        // handoff). Contact samples are stamped with the HOST twist store
+        // (PointerEvent.twist is always 0 from Android WebView; the vendor
+        // posture stream is the only roll source, exactly like Krita).
+        if !ANDROID_ATTACHED.load(Ordering::Acquire) {
+            return false;
+        }
+        if samples.is_empty() {
+            return true;
+        }
+        let now_ms = ink_engine::clock::now_ms();
+        let finite_or_zero = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let mut pushed = 0usize;
+        // TASK-204 proof (throttled): count bridge arrivals by phase.
+        static BRIDGE_COUNT: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let first_phase = samples[0].phase;
+        let n = BRIDGE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        if n == 1 || n % 120 == 0 {
+            crate::native_engine::log_engine_line(&format!(
+                "Android webview-pen bridge #{n} first_phase={first_phase} len={}",
+                samples.len()
+            ));
+        }
+        // TASK-205: React bridge coords are window/client physical px,
+        // but the Android engine viewport is surface-local @0,0 (the JNI
+        // path subtracts the cutout origin). Convert the same way here —
+        // otherwise bridge hover/contact samples fall outside
+        // `contains_phys`, the engine clears the cursor, and the preview
+        // never shows even though samples arrive.
+        let (origin_x, origin_y) = crate::native_engine::cutout_origin_phys();
+        if let Ok(mut guard) = crate::native_engine::ANDROID_WININK_PRODUCER.lock() {
+            if let Some(tx) = guard.as_mut() {
+                let mut batch: Vec<ink_engine::NativeInputSample> =
+                    Vec::with_capacity(samples.len());
+                for s in samples {
+                    if !s.phys_x.is_finite() || !s.phys_y.is_finite() {
+                        continue;
+                    }
+                    let phase = s.phase.min(4);
+                    let pressure = if phase == 1 || phase == 2 {
+                        if s.pressure.is_finite() && s.pressure > 0.0 {
+                            s.pressure.clamp(0.006, 1.0)
+                        } else {
+                            0.006
+                        }
+                    } else {
+                        0.0
+                    };
+                    let ts = if s.timestamp_ms.is_finite() && s.timestamp_ms > 0.0 {
+                        s.timestamp_ms
+                    } else {
+                        now_ms
+                    };
+                    // Host twist wins over the DOM event's twist (which
+                    // Android WebView leaves at 0); fall back to DOM only
+                    // before the vendor stream has reported anything.
+                    let twist = crate::native_engine::current_sample_twist(ts)
+                        .unwrap_or_else(|| finite_or_zero(s.twist).rem_euclid(360.0));
+                    let mut buttons: u16 = match phase {
+                        1 | 2 => 1,
+                        _ => 0,
+                    };
+                    if s.is_eraser {
+                        buttons |= 8;
+                    }
+                    if s.space_key {
+                        buttons |= 0x0200;
+                    }
+                    if s.ctrl_key {
+                        buttons |= 0x0400;
+                    }
+                    if s.shift_key {
+                        buttons |= 0x0800;
+                    }
+                    if s.alt_key {
+                        buttons |= 0x1000;
+                    }
+                    batch.push(ink_engine::NativeInputSample {
+                        phys_x: s.phys_x - origin_x,
+                        phys_y: s.phys_y - origin_y,
+                        pressure,
+                        tilt_x: finite_or_zero(s.tilt_x).clamp(-90.0, 90.0),
+                        tilt_y: finite_or_zero(s.tilt_y).clamp(-90.0, 90.0),
+                        twist,
+                        timestamp_ms: ts,
+                        buttons,
+                        phase,
+                        backend: 2,
+                    });
+                }
+                pushed = batch.len();
+                tx.push_batch(&batch);
+            }
+        }
+        pushed > 0
+    }
+
+    pub fn push_webview_touch_samples(_samples: &[WebviewTouchSample]) -> bool {
+        false
+    }
+
+    /// Attach: the android host owns the winink ring itself (SPSC
+    /// producers cannot be cloned) and stashes it in
+    /// `ANDROID_WININK_PRODUCER`; tablet_input flips its status flag and
+    /// the bridge above pushes through that same producer (TASK-204).
+    /// Kept separate from the shared signature on purpose.
+    pub fn attach_status_only(_hit_test: ink_engine::SharedHitTest) {
+        ANDROID_ATTACHED.store(true, Ordering::Release);
+    }
+
+    pub fn detach_status_only() {
+        ANDROID_ATTACHED.store(false, Ordering::SeqCst);
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
 mod fallback_impl {
     use super::*;
 
@@ -6577,7 +6726,11 @@ pub fn start_tablet_input(
     {
         linux_impl::start(window, mode, channel)
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "android")]
+    {
+        android_impl::start(window, mode, channel)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
     {
         fallback_impl::start(window, mode, channel)
     }
@@ -6588,7 +6741,9 @@ pub fn stop_tablet_input() {
     win_impl::stop();
     #[cfg(target_os = "linux")]
     linux_impl::stop();
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "android")]
+    android_impl::stop();
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
     fallback_impl::stop();
 }
 
@@ -6601,7 +6756,11 @@ pub fn get_tablet_status() -> TabletStatus {
     {
         linux_impl::get_status()
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "android")]
+    {
+        android_impl::get_status()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
     {
         fallback_impl::get_status()
     }
@@ -6616,7 +6775,11 @@ pub fn push_webview_pen_samples(samples: &[WebviewPenSample]) -> bool {
     {
         linux_impl::push_webview_pen_samples(samples)
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "android")]
+    {
+        android_impl::push_webview_pen_samples(samples)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
     {
         fallback_impl::push_webview_pen_samples(samples)
     }
@@ -6631,10 +6794,24 @@ pub fn push_webview_touch_samples(samples: &[WebviewTouchSample]) -> bool {
     {
         linux_impl::push_webview_touch_samples(samples)
     }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    #[cfg(target_os = "android")]
+    {
+        android_impl::push_webview_touch_samples(samples)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
     {
         fallback_impl::push_webview_touch_samples(samples)
     }
+}
+
+#[cfg(target_os = "android")]
+pub fn attach_engine_rings_android(hit_test: ink_engine::SharedHitTest) {
+    android_impl::attach_status_only(hit_test);
+}
+
+#[cfg(target_os = "android")]
+pub fn detach_engine_rings_android() {
+    android_impl::detach_status_only();
 }
 
 #[cfg(target_os = "linux")]

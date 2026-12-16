@@ -330,6 +330,10 @@ export interface AppSettings {
   scratchDiskPath: string;
   scratchDiskCompression: ScratchDiskCompression;
   cpuWorkerThreads: number; // 0 = Auto (all logical cores)
+  /** Android only: when true, single-finger drawing on the canvas is blocked
+   *  (palm/finger UI taps and two-finger pan/zoom still work). Defaults to
+   *  true on Android at first load; ignored on desktop. */
+  stylusOnlyDrawing: boolean;
   useNativeRustAcceleration: boolean;
   preview3DMaxResolution: Preview3DMaxResolution;
   preview3DAntialias: boolean;
@@ -405,6 +409,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   scratchDiskPath: '',
   scratchDiskCompression: 'lz4',
   cpuWorkerThreads: 0,
+  stylusOnlyDrawing: false,
   useNativeRustAcceleration: true,
   preview3DMaxResolution: 1920,
   preview3DAntialias: true,
@@ -614,12 +619,19 @@ function readLegacyPalmRejectionMode(): TouchPalmRejectionMode | null {
   return null;
 }
 
+/** Android WebView runtime (Tauri Android). Used for Android-only defaults. */
+export function isAndroidRuntime(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /Android/i.test(navigator.userAgent || '');
+}
+
 export function loadAppSettings(): AppSettings {
   const legacyPalm = readLegacyPalmRejectionMode();
   try {
     if (typeof localStorage === 'undefined' || typeof localStorage.getItem !== 'function') {
       return {
         ...DEFAULT_APP_SETTINGS,
+        stylusOnlyDrawing: isAndroidRuntime(),
         appearance: { ...DEFAULT_APPEARANCE_CONFIG },
         shortcuts: {},
         modifierKeys: { ...DEFAULT_MODIFIER_KEY_SETTINGS },
@@ -695,6 +707,10 @@ export function loadAppSettings(): AppSettings {
         typeof parsed.offloadInactiveTabs === 'boolean'
           ? parsed.offloadInactiveTabs
           : DEFAULT_APP_SETTINGS.offloadInactiveTabs;
+      const validStylusOnlyDrawing: boolean =
+        typeof parsed.stylusOnlyDrawing === 'boolean'
+          ? parsed.stylusOnlyDrawing
+          : DEFAULT_APP_SETTINGS.stylusOnlyDrawing;
       // 'webgl2' is a legacy WebGL-renderer value; the DX12 engine treats it exactly like 'auto'.
       const validRenderBackend: RenderBackend = ['auto', 'canvas2d'].includes(
         parsed.renderBackend
@@ -871,6 +887,7 @@ export function loadAppSettings(): AppSettings {
         scratchDiskPath: validScratchDiskPath,
         scratchDiskCompression: validScratchDiskCompression,
         cpuWorkerThreads: validCpuWorkerThreads,
+        stylusOnlyDrawing: validStylusOnlyDrawing,
         useNativeRustAcceleration: validUseNativeRustAcceleration,
         preview3DMaxResolution: validPreview3DMaxResolution,
         preview3DAntialias: validPreview3DAntialias,
@@ -888,6 +905,7 @@ export function loadAppSettings(): AppSettings {
     } else if (storedNickname) {
       return {
         ...DEFAULT_APP_SETTINGS,
+        stylusOnlyDrawing: isAndroidRuntime(),
         appearance: { ...DEFAULT_APPEARANCE_CONFIG },
         userName: storedNickname,
         hasPromptedName: true,
@@ -906,6 +924,7 @@ export function loadAppSettings(): AppSettings {
   }
   return {
     ...DEFAULT_APP_SETTINGS,
+    stylusOnlyDrawing: isAndroidRuntime(),
     appearance: { ...DEFAULT_APPEARANCE_CONFIG },
     shortcuts: {},
     modifierKeys: { ...DEFAULT_MODIFIER_KEY_SETTINGS },

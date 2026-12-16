@@ -66,6 +66,14 @@ impl CpuPresenter {
             SurfaceTarget::ExternalFrame { sink, .. } => {
                 Self::External(ExternalCallbackPresenter::new(Arc::clone(sink)))
             }
+            // Android's CPU fallback presenter is not implemented yet; the GPU
+            // (Vulkan) path is the supported route on Android. Fall back to
+            // counting frames without presenting rather than failing match exhaustiveness.
+            #[cfg(target_os = "android")]
+            SurfaceTarget::AndroidNdk { .. } => Self::Headless { frames: 0 },
+            // WASM: CPU presenter not used — GPU (WebGPU) is the only rendering path.
+            #[cfg(target_arch = "wasm32")]
+            SurfaceTarget::Canvas { .. } => Self::Headless { frames: 0 },
         }
     }
 

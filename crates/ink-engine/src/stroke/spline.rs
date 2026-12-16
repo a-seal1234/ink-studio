@@ -164,6 +164,14 @@ fn monotone_segment_tangents(
     [m1.clamp(-bound, bound), m2.clamp(-bound, bound)]
 }
 
+/// Wrap-aware angular interpolation (TASK-206: shared with the engine
+/// segment resamplers, which previously interpolated twist plain-linear
+/// and swept backwards across the 0/360 seam).
+#[inline]
+pub fn interpolate_angle_deg_wrap(a: f32, b: f32, t: f32) -> f32 {
+    interpolate_angle_deg(a, b, t)
+}
+
 #[inline]
 fn interpolate_angle_deg(a: f32, b: f32, t: f32) -> f32 {
     let mut delta = (b - a) % 360.0;

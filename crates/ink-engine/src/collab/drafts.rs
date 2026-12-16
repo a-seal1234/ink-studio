@@ -24,7 +24,11 @@ use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 /// A draft is dropped this long after `STROKE_FINISH` if its tiles never arrived.
 pub const DRAFT_FINISHED_TIMEOUT: Duration = Duration::from_secs(10);

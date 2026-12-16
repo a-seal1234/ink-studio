@@ -34,6 +34,8 @@ use crate::tools::{
 use crate::types::{
     CameraState, CursorConfig, GpuInitPreferences, GpuPowerPreference, SurfaceTarget, ViewportRect,
 };
+#[cfg(target_arch = "wasm32")]
+use crate::types::WasmCanvas;
 use bytemuck::{Pod, Zeroable};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -41,6 +43,10 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 /// Tile-pool budget on WARP. Its "VRAM" is system RAM the CPU rasterizer walks every frame.
 pub(crate) const SOFTWARE_ADAPTER_VRAM_CAP_BYTES: u64 = 64 * 1024 * 1024;
@@ -278,6 +284,9 @@ enum OutputTarget {
         /// Wayland canvas surface this swapchain lives on (`SurfaceTarget::RawWindow`).
         #[cfg(target_os = "linux")]
         wayland: Option<WaylandSurfaceBinding>,
+        /// Android canvas window this swapchain lives on (`SurfaceTarget::AndroidNdk`).
+        #[cfg(target_os = "android")]
+        android: Option<AndroidSurfaceBinding>,
     },
     Headless {
         texture: wgpu::Texture,
@@ -295,6 +304,13 @@ enum OutputTarget {
 #[cfg(target_os = "linux")]
 struct WaylandSurfaceBinding {
     handles: crate::types::LinuxRawSurfaceHandles,
+    on_resize: Arc<dyn Fn(u32, u32) + Send + Sync>,
+}
+
+/// The `SurfaceTarget::AndroidNdk` data an Android swapchain keeps for resizes and recovery.
+#[cfg(target_os = "android")]
+struct AndroidSurfaceBinding {
+    native_window: usize,
     on_resize: Arc<dyn Fn(u32, u32) + Send + Sync>,
 }
 
@@ -489,6 +505,8 @@ pub struct GpuRenderer {
     viewport_capture_redraw: bool,
     validation_error_count: Arc<AtomicU64>,
     validation_error_baseline: u64,
+    /// D: compute shader dispatches (for WASM debugging)
+    pub compute_dispatches: std::sync::atomic::AtomicU64,
     queue: wgpu::Queue,
     output: OutputTarget,
     surface_format: wgpu::TextureFormat,
@@ -534,7 +552,7 @@ pub struct GpuRenderer {
 
     // Phase 6: Native Sparse R8Unorm Selection Mask Atlas & Animated GPU Marching Ants Overlay
     selection_overlay: GpuSelectionOverlay,
-    ants_start_instant: std::time::Instant,
+    ants_start_instant: Instant,
     // Phase 6: Native GPU Liquify, 5-Mode Transform/Warp, Live Tool/Filter Preview & Collab GPU Drafts
     liquify_engine: GpuLiquifyEngine,
     transform_engine: GpuTransformEngine,
@@ -599,6 +617,8 @@ impl GpuRenderer {
     /// multi-adapter (Discrete -> Integrated -> WARP, honoring `preferences`), and low-VRAM
     /// automatic fallback so broken/unsigned `dxcompiler.dll`, sleeping discrete GPUs, or tight
     /// iGPU VRAM never leave InkStudio with a blank canvas.
+    // TASK-207 wasm stack: ~38 KB return value; never inline into recovery/spawn frames.
+    #[inline(never)]
     pub fn new_with_options(
         target: SurfaceTarget,
         doc_width: u32,
@@ -626,6 +646,64 @@ impl GpuRenderer {
             doc_height,
             vram_budget_bytes,
             preferences,
+        )
+    }
+
+    /// WASM async bootstrap: creates a WebGPU device + surface on the host `<canvas>`.
+    ///
+    /// Replaces the synchronous `new_with_options` (which uses `pollster::block_on`) with
+    /// proper `async` adapter/device requests via `wasm-bindgen-futures`. The caller must
+    /// `.await` this before the first `EngineCore::step()`.
+    #[cfg(target_arch = "wasm32")]
+    // TASK-207 wasm stack: big async body; never inline into the spawn_wasm future frame.
+    #[inline(never)]
+    pub async fn new_wasm(
+        canvas: WasmCanvas,
+        doc_width: u32,
+        doc_height: u32,
+        vram_budget_bytes: u64,
+        preferences: GpuInitPreferences,
+    ) -> Result<Self, String> {
+        use wgpu::{Backends, InstanceDescriptor, RequestAdapterOptions, PowerPreference};
+        // 1. Create instance with BROWSER_WEBGPU backend only.
+        let mut instance_desc = InstanceDescriptor::new_without_display_handle();
+        instance_desc.backends = Backends::BROWSER_WEBGPU;
+        let instance = wgpu::Instance::new(instance_desc);
+        // 2. Create surface from the WasmCanvas wrapper (no transmute needed).
+        let surface = instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas.0.clone()))
+            .map_err(|e| format!("WASM create_surface failed: {e}"))?;
+        // 3. Request adapter (async — no pollster).
+        let adapter = instance
+            .request_adapter(&RequestAdapterOptions {
+                power_preference: PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| format!("WASM: no WebGPU adapter found: {e}"))?;
+        // 4. Request device (async — no pollster).
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("ink-engine-wasm-device"),
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| format!("WASM request_device failed: {e}"))?;
+        // 5. Build the full renderer on the prepared adapter/device.
+        let target = SurfaceTarget::Canvas {
+            canvas,
+            on_resize: Arc::new(|_, _| {}),
+        };
+        Self::try_build_on_adapter_with_device(
+            instance,
+            adapter,
+            target,
+            doc_width,
+            doc_height,
+            vram_budget_bytes,
+            preferences,
+            false,
+            Some((device, queue)),
         )
     }
 
@@ -798,6 +876,7 @@ impl GpuRenderer {
             is_software_adapter: env.adapter.get_info().device_type == wgpu::DeviceType::Cpu,
             uma_freed_bytes_since_flush: 0,
             present_mode_label: "Headless".to_string(),
+            compute_dispatches: std::sync::atomic::AtomicU64::new(0),
             composition_mode_label: format!("Headless {GPU_BACKEND_LABEL}"),
             gpu_preferences: GpuInitPreferences::default(),
             doc_width: doc_w,
@@ -817,7 +896,7 @@ impl GpuRenderer {
             compositor,
             brush_engine,
             selection_overlay,
-            ants_start_instant: std::time::Instant::now(),
+            ants_start_instant: Instant::now(),
             liquify_engine,
             transform_engine,
             tool_preview,
@@ -869,7 +948,7 @@ impl GpuRenderer {
             let adapter_matches_pass =
                 |a: &wgpu::Adapter| (a.get_info().device_type == wgpu::DeviceType::Cpu) == software_pass;
             for (compiler_label, compiler) in compiler_order.iter().cloned() {
-                let t_inst = std::time::Instant::now();
+                let t_inst = Instant::now();
                 let instance = Self::create_platform_instance(compiler);
                 if profile_init {
                     eprintln!("[gpu-init] create_instance({compiler_label}): {:.1} ms", t_inst.elapsed().as_secs_f64() * 1000.0);
@@ -899,14 +978,28 @@ impl GpuRenderer {
                             }
                         }
                     },
+                    #[cfg(target_os = "android")]
+                    SurfaceTarget::AndroidNdk { native_window, .. } => unsafe {
+                        match Self::create_android_surface(&instance, *native_window) {
+                            Ok(s) => Some(s),
+                            Err(e) => {
+                                attempt_errors.push(format!(
+                                    "{compiler_label}: Android create_surface_unsafe failed: {e}"
+                                ));
+                                continue;
+                            }
+                        }
+                    },
                     #[cfg(target_os = "linux")]
                     SurfaceTarget::ExternalFrame { .. } => None,
+                    #[cfg(target_arch = "wasm32")]
+                    SurfaceTarget::Canvas { .. } => None,
                 };
 
                 // Fast path: probe the single OS/user-preferred DX12 adapter first via `request_adapter`
                 // (avoids waking sleeping secondary GPUs or probing all DXGI adapters on cold launch).
                 // Fall back to full `enumerate_adapters` multi-adapter iteration only if this fails!
-                let t_enum = std::time::Instant::now();
+                let t_enum = Instant::now();
                 let req_power = match preferences.power_preference {
                     GpuPowerPreference::HighPerformance => wgpu::PowerPreference::HighPerformance,
                     GpuPowerPreference::LowPower => wgpu::PowerPreference::LowPower,
@@ -973,8 +1066,14 @@ impl GpuRenderer {
                         SurfaceTarget::RawWindow { handles, .. } => unsafe {
                             Self::create_wayland_surface(&instance, *handles).ok()
                         },
+                        #[cfg(target_os = "android")]
+                        SurfaceTarget::AndroidNdk { native_window, .. } => unsafe {
+                            Self::create_android_surface(&instance, *native_window).ok()
+                        },
                         #[cfg(target_os = "linux")]
                         SurfaceTarget::ExternalFrame { .. } => None,
+                        #[cfg(target_arch = "wasm32")]
+                        SurfaceTarget::Canvas { .. } => None,
                     };
                     let mut adapters =
                         pollster::block_on(instance.enumerate_adapters(Self::active_backends()));
@@ -1176,8 +1275,27 @@ impl GpuRenderer {
         gpu_preferences: GpuInitPreferences,
         conservative_limits: bool,
     ) -> Result<Self, String> {
+        Self::try_build_on_adapter_with_device(
+            instance, adapter, target, doc_width, doc_height, vram_budget_bytes,
+            gpu_preferences, conservative_limits, None,
+        )
+    }
+
+    fn try_build_on_adapter_with_device(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        target: SurfaceTarget,
+        doc_width: u32,
+        doc_height: u32,
+        vram_budget_bytes: u64,
+        gpu_preferences: GpuInitPreferences,
+        conservative_limits: bool,
+        pre_created_device: Option<(wgpu::Device, wgpu::Queue)>,
+    ) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         let mut wayland_binding: Option<WaylandSurfaceBinding> = None;
+        #[cfg(target_os = "android")]
+        let mut android_binding: Option<AndroidSurfaceBinding> = None;
         #[cfg(target_os = "linux")]
         let mut external_sink: Option<Arc<dyn crate::types::ExternalFrameSink>> = None;
         let (raw_surface, visual_ptr_opt, on_configured_opt, on_recover_opt, headless_dims) =
@@ -1210,10 +1328,26 @@ impl GpuRenderer {
                     wayland_binding = Some(WaylandSurfaceBinding { handles, on_resize });
                     (Some(surface), None, None, None, None)
                 }
+                #[cfg(target_os = "android")]
+                SurfaceTarget::AndroidNdk { native_window, on_resize } => {
+                    if native_window == 0 {
+                        return Err("Null ANativeWindow pointer".to_string());
+                    }
+                    let surface = unsafe { Self::create_android_surface(&instance, native_window) }
+                        .map_err(|e| format!("Failed to create wgpu Vulkan Android surface: {e}"))?;
+                    android_binding = Some(AndroidSurfaceBinding { native_window, on_resize });
+                    (Some(surface), None, None, None, None)
+                }
                 #[cfg(target_os = "linux")]
                 SurfaceTarget::ExternalFrame { sink, width, height } => {
                     external_sink = Some(sink);
                     (None, None, None, None, Some((width.max(1), height.max(1))))
+                }
+                #[cfg(target_arch = "wasm32")]
+                SurfaceTarget::Canvas { canvas, .. } => {
+                    let surface = instance.create_surface(wgpu::SurfaceTarget::Canvas(canvas.0.clone()))
+                        .map_err(|e| format!("WASM create_surface failed: {e}"))?;
+                    (Some(surface), None, None, None, None)
                 }
             };
 
@@ -1263,10 +1397,11 @@ impl GpuRenderer {
             .min(adapter_limits.max_sampled_textures_per_shader_stage);
 
         let profile_init = std::env::var_os("INK_ENGINE_PROFILE_INIT").is_some();
-        let t_dev = std::time::Instant::now();
+        let t_dev = Instant::now();
         // Use `MemoryHints::MemoryUsage` (8 MB min / 64 MB max device blocks, 4 MB host blocks)
         // instead of `Performance` (128-256 MB per D3D12 heap category) so low-VRAM iGPUs &
         // ResourceHeapTier 1 adapters never OOM during cold launch.
+        #[cfg(not(target_arch = "wasm32"))]
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ink-engine-dx12-device"),
             // Empty unless `INK_PROF_GPU_PASSES` asks for GPU pass timestamps (profiling only).
@@ -1276,6 +1411,9 @@ impl GpuRenderer {
             ..Default::default()
         }))
         .map_err(|e| format!("Failed to create DX12 wgpu device: {e}"))?;
+        #[cfg(target_arch = "wasm32")]
+        let (device, queue) = pre_created_device
+            .ok_or_else(|| "WASM: device must be pre-created asynchronously".to_string())?;
         if profile_init {
             eprintln!("[gpu-init] request_device('{}'): {:.1} ms", adapter_name, t_dev.elapsed().as_secs_f64() * 1000.0);
         }
@@ -1293,11 +1431,19 @@ impl GpuRenderer {
                 // device-rebuild recovery loops!
                 if matches!(err, wgpu::Error::Validation { .. }) {
                     val_count.fetch_add(1, Ordering::Relaxed);
+                    #[cfg(target_arch = "wasm32")]
+                    web_sys::console::error_1(
+                        &format!("[ink-engine] Non-fatal wgpu validation error: {err}").into(),
+                    );
                     eprintln!(
                         "[ink-engine] Non-fatal wgpu validation error (device retained): {err}"
                     );
                 } else {
                     let msg = err.to_string();
+                    #[cfg(target_arch = "wasm32")]
+                    web_sys::console::error_1(
+                        &format!("[ink-engine] Fatal wgpu device error: {msg}").into(),
+                    );
                     eprintln!("[ink-engine] Fatal wgpu device error (triggering recovery): {msg}");
                     if let Ok(mut g) = fatal_msg.lock() {
                         if g.is_none() {
@@ -1355,7 +1501,7 @@ impl GpuRenderer {
                 };
 
                 let pm_label = format!("{present_mode:?}");
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
                 let comp_label = if is_software_adapter {
                     "DirectComposition (DX12 WARP Software)".to_string()
                 } else {
@@ -1366,6 +1512,12 @@ impl GpuRenderer {
                     format!("Wayland Subsurface (Vulkan {SOFTWARE_ADAPTER_LABEL} Software)")
                 } else {
                     "Wayland Subsurface (Vulkan)".to_string()
+                };
+                #[cfg(target_os = "android")]
+                let comp_label = if is_software_adapter {
+                    format!("Android Surface (Vulkan {SOFTWARE_ADAPTER_LABEL} Software)")
+                } else {
+                    "Android Surface (Vulkan)".to_string()
                 };
                 (
                     OutputTarget::Surface {
@@ -1382,6 +1534,8 @@ impl GpuRenderer {
                         on_recover_visual: on_recover_opt,
                         #[cfg(target_os = "linux")]
                         wayland: wayland_binding.take(),
+                        #[cfg(target_os = "android")]
+                        android: android_binding.take(),
                     },
                     format,
                     pm_label,
@@ -1483,9 +1637,9 @@ impl GpuRenderer {
         if profile_init {
             eprintln!("[gpu-init] compositor targets: {viewport_target_reason}");
         }
-        let t_sub = std::time::Instant::now();
+        let t_sub = Instant::now();
         let build_startup_subsystems = move |device: wgpu::Device, queue: wgpu::Queue| {
-            let tc = std::time::Instant::now();
+            let tc = Instant::now();
             let compositor = WgpuCompositor::new_with_target_format(
                 &device,
                 &queue,
@@ -1501,7 +1655,7 @@ impl GpuRenderer {
                 );
             }
 
-            let tb = std::time::Instant::now();
+            let tb = Instant::now();
             let mut brush_engine = GpuBrushEngine::new(&device, &queue);
             brush_engine.set_viewport_format(viewport_target_format);
             if profile_init {
@@ -1623,16 +1777,22 @@ impl GpuRenderer {
         ) = {
             let dev_clone = device.clone();
             let q_clone = queue.clone();
-            match std::thread::Builder::new()
-                .name("ink-dx12-init".to_string())
-                .stack_size(8 * 1024 * 1024)
-                .spawn(move || build_startup_subsystems(dev_clone, q_clone))
-            {
-                Ok(handle) => handle
-                    .join()
-                    .map_err(|_| "DX12 startup subsystem initialization thread panicked".to_string())?,
-                Err(_) => build_startup_subsystems(device.clone(), queue.clone()),
-            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let startup_result = {
+                match std::thread::Builder::new()
+                    .name("ink-dx12-init".to_string())
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn(move || build_startup_subsystems(dev_clone, q_clone))
+                {
+                    Ok(handle) => handle
+                        .join()
+                        .map_err(|_| "DX12 startup subsystem initialization thread panicked".to_string())?,
+                    Err(_) => build_startup_subsystems(device.clone(), queue.clone()),
+                }
+            };
+            #[cfg(target_arch = "wasm32")]
+            let startup_result = build_startup_subsystems(dev_clone, q_clone);
+            startup_result
         };
 
         let selection_overlay = GpuSelectionOverlay::new(&device, surface_format);
@@ -1649,7 +1809,7 @@ impl GpuRenderer {
         let tile_pool_budget = vram_budget_bytes
             .saturating_sub(compositor_vram)
             .max((vram_budget_bytes / 2).max(16 * 512 * 1024));
-        let t_pool = std::time::Instant::now();
+        let t_pool = Instant::now();
         let tile_pool = GpuTilePool::new(&device, tile_pool_budget);
         if profile_init {
             eprintln!(
@@ -1658,7 +1818,7 @@ impl GpuRenderer {
                 t_pool.elapsed().as_secs_f64() * 1000.0,
             );
         }
-        let ants_start_instant = std::time::Instant::now();
+        let ants_start_instant = Instant::now();
 
         // Flush any deferred OOM/DeviceLost error reported during resource or pipeline creation so
         // `new_with_options` can automatically retry conservative VRAM or advance to iGPU/WARP.
@@ -1685,6 +1845,7 @@ impl GpuRenderer {
             viewport_capture_redraw: false,
             validation_error_count,
             validation_error_baseline: 0,
+            compute_dispatches: std::sync::atomic::AtomicU64::new(0),
             queue,
             output,
             surface_format,
@@ -1731,6 +1892,12 @@ impl GpuRenderer {
     /// - never hits concurrent DX12 PSO compilation or `wgpu::Queue::PendingWrites` contention, and
     /// - isolates any shader compilation panic and is joined cleanly in `Drop` BEFORE device teardown.
     pub fn spawn_background_prewarm(&mut self, running: Arc<AtomicBool>) {
+        // WASM: single-threaded — skip background prewarm entirely (no idle thread budget).
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = running;
+            return;
+        }
         if let Some(prev) = self.prewarm_thread.take() {
             self.prewarm_stop.store(true, Ordering::Release);
             let _ = prev.join();
@@ -1973,6 +2140,29 @@ impl GpuRenderer {
         .map_err(|e| e.to_string())
     }
 
+    /// Creates the Vulkan swapchain surface on the host's Android `ANativeWindow`.
+    ///
+    /// # Safety
+    /// `native_window` must be a live `ANativeWindow*` (see `SurfaceTarget::AndroidNdk`).
+    #[cfg(target_os = "android")]
+    unsafe fn create_android_surface(
+        instance: &wgpu::Instance,
+        native_window: usize,
+    ) -> Result<wgpu::Surface<'static>, String> {
+        use wgpu::rwh::{RawDisplayHandle, RawWindowHandle, AndroidNdkWindowHandle};
+        let window = std::ptr::NonNull::new(native_window as *mut std::ffi::c_void)
+            .ok_or_else(|| "null ANativeWindow".to_string())?;
+        unsafe {
+            instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
+                raw_display_handle: Some(RawDisplayHandle::Android(
+                    wgpu::rwh::AndroidDisplayHandle::new(),
+                )),
+                raw_window_handle: RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(window)),
+            })
+        }
+        .map_err(|e| e.to_string())
+    }
+
     /// DirectComposition exists only on Windows; Linux hosts never build this target.
     #[cfg(not(target_os = "windows"))]
     unsafe fn create_visual_surface(
@@ -2128,6 +2318,13 @@ impl GpuRenderer {
 
     pub fn adapter_name(&self) -> &str {
         &self.adapter_name
+    }
+
+    /// D: compute shader dispatches counter (for WASM debugging).
+    pub fn compute_dispatches(&self) -> u64 {
+        self.compute_dispatches.load(std::sync::atomic::Ordering::Relaxed)
+            + crate::brush::sparse_stroke::DAB_COMPUTE_DISPATCHES
+                .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// True on WARP (Microsoft Basic Render Driver), the DX12 software rasterizer.
@@ -2568,6 +2765,17 @@ impl GpuRenderer {
 
     pub fn brush_engine_mut(&mut self) -> &mut GpuBrushEngine {
         &mut self.brush_engine
+    }
+
+    /// WASM (TASK-207): drains stroke-commit chunks whose non-blocking `map_async`
+    /// readback has resolved. Never blocks; un-ready chunks stay queued for a later
+    /// frame. Returns one entry per fully drained commit, in completion order.
+    #[cfg(target_arch = "wasm32")]
+    pub fn drain_ready_wasm_stroke_commits(
+        &mut self,
+    ) -> Vec<(u64, Result<Vec<(TileCoord, Vec<u8>, u64)>, String>)> {
+        self.brush_engine
+            .drain_ready_wasm_chunks(&mut self.tile_pool)
     }
 
     /// Resolves tip layer count & natural aspect ratio for a brush configuration so
@@ -3060,6 +3268,8 @@ impl GpuRenderer {
         secondary_dabs: &[GpuBrushDab],
         scratch: Option<&dyn ScratchBackend>,
     ) -> (Vec<TileCoord>, Option<(f32, f32, f32, f32)>) {
+        // D: compute shader dispatches counter (for WASM debugging)
+        self.compute_dispatches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.tile_pool.begin_frame();
         self.selection_overlay
             .sync_from_mask(&self.device, &self.queue, doc.selection.as_ref());
@@ -4431,6 +4641,13 @@ impl GpuRenderer {
                 on_resize: Arc::clone(&binding.on_resize),
             };
         }
+        #[cfg(target_os = "android")]
+        if let OutputTarget::Surface { android: Some(binding), .. } = &self.output {
+            return SurfaceTarget::AndroidNdk {
+                native_window: binding.native_window,
+                on_resize: Arc::clone(&binding.on_resize),
+            };
+        }
         match &self.output {
             #[cfg(target_os = "linux")]
             OutputTarget::External(ext) => SurfaceTarget::ExternalFrame {
@@ -5565,7 +5782,7 @@ impl GpuRenderer {
             remote_drafts: Some(&mut self.remote_drafts),
         };
 
-        let t_encode = std::time::Instant::now();
+        let t_encode = Instant::now();
         self.compositor.encode_viewport_frame_with_overlays(
             &self.device,
             &self.queue,
@@ -5920,7 +6137,6 @@ impl GpuRenderer {
 #[cfg(test)]
 mod startup_resilience_tests {
     use super::*;
-    use std::time::Instant;
 
     #[test]
     fn test_dx12_cold_startup_is_fast_and_parallel() {

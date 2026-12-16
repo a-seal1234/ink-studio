@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>WebGPU hello</title></head>
+<body style="margin:0;background:#1a1a2e">
+<canvas id="c" width="800" height="600" style="display:block;margin:20px auto;background:#242424"></canvas>
+<div id="log" style="color:#eee;font:14px monospace;padding:8px"></div>
+<script type="module">
+const log = (m) => { document.getElementById('log').textContent += m + '\n'; console.log(m); };
+try {
+  const adapter = await navigator.gpu.requestAdapter();
+  log('adapter: ' + !!adapter);
+  const device = await adapter.requestDevice();
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('webgpu');
+  const format = navigator.gpu.getPreferredCanvasFormat();
+  ctx.configure({ device, format, alphaMode: 'opaque' });
+  log('configured format=' + format);
+  function frame() {
+    const tex = ctx.getCurrentTexture();
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{
+        view: tex.createView(),
+        clearValue: { r: 1, g: 0, b: 0, a: 1 },
+        loadOp: 'clear',
+        storeOp: 'store',
+      }],
+    });
+    pass.end();
+    device.queue.submit([encoder.finish()]);
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+  log('loop started');
+} catch (e) {
+  log('ERR: ' + e);
+}
+</script>
+</body>
+</html>

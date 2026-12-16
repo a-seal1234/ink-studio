@@ -25,9 +25,11 @@ use flate2::Compression;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -39,6 +41,7 @@ const MAX_TILE_ENTRIES: usize = 120_000;
 const PREVIEW_MAX_DIM: u32 = 512;
 const STREAM_CHUNK_TILES: usize = 64;
 
+#[cfg(not(target_arch = "wasm32"))]
 static STREAM_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn default_mask_value() -> u8 {
@@ -840,6 +843,7 @@ fn write_ink_to_writer<W: Write>(
     ))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn atomic_replace_file(tmp_path: &Path, target_path: &Path) -> Result<(), String> {
     match std::fs::rename(tmp_path, target_path) {
         Ok(()) => Ok(()),
@@ -888,6 +892,7 @@ fn atomic_replace_file(tmp_path: &Path, target_path: &Path) -> Result<(), String
 /// Streams a `.ink` v2 ZIP archive directly to `target_path` via a sibling temporary file
 /// and atomic rename, compressing sparse raster/impasto/mask tiles in bounded Rayon chunks
 /// with zero full-archive RAM buffering!
+#[cfg(not(target_arch = "wasm32"))]
 pub fn write_ink_document_to_file(
     doc: &Document,
     target_path: &Path,

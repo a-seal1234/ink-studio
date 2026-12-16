@@ -159,7 +159,7 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
           style={exitClusterStyle}
           className={`absolute top-3 ${
             leftHandedMode ? 'left-3' : 'right-3'
-          } z-45 h-7 px-1 rounded-full border border-ui-default shadow-ui-floating flex items-center gap-0.5 transition-opacity duration-150 ui-icon-stroke`}
+          } z-45 min-h-11 px-1.5 rounded-full border border-ui-default shadow-ui-floating flex items-center gap-0.5 transition-opacity duration-150 ui-icon-stroke`}
         >
           <button
             type="button"
@@ -167,7 +167,7 @@ const FocusModeOverlayActive: React.FC<FocusModeOverlayProps> = React.memo(
             onClick={() => workspaceStoreActions.setPalettesHidden(false)}
             title={t('Exit Focus Mode (Tab)')}
             aria-label={t('Exit Focus Mode (Tab)')}
-            className="h-5 px-2 rounded-full text-[10.5px] font-medium text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+            className="min-h-11 px-3.5 rounded-full text-[11px] font-medium text-ui-secondary hover:text-ui-primary hover:bg-ui-control-hover flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
           >
             <Eye className="w-3 h-3 text-ui-accent shrink-0" />
             <span>{t('Exit Focus')}</span>

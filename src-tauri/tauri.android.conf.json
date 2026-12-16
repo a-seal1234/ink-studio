@@ -1,0 +1,16 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Ink Studio",
+        "transparent": true,
+        "decorations": false,
+        "resizable": false,
+        "maximized": true,
+        "backgroundColor": "#00000000",
+        "visible": true
+      }
+    ]
+  }
+}

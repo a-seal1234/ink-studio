@@ -10,6 +10,9 @@ use crate::collab::CpuRemoteDraftManager;
 use crate::document::Document;
 use crate::memory::ScratchBackend;
 use crate::types::SurfaceTarget;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 /// Brush cursor outline drawn over the CPU frame (viewport physical pixels).

@@ -10409,10 +10409,11 @@ pub(crate) fn sparse_stroke_project_flags(
     binarize_mono: bool,
     single_page: bool,
 ) -> u32 {
-    u32::from(premultiply_straight)
+    let bits = u32::from(premultiply_straight)
         | (u32::from(use_nearest) << 1)
         | (u32::from(binarize_mono) << 2)
-        | (u32::from(single_page) << 3)
+        | (u32::from(single_page) << 3);
+    bits
 }
 
 #[allow(clippy::too_many_arguments)]

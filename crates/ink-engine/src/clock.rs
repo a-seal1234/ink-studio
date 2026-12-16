@@ -25,7 +25,16 @@ pub fn now_ms() -> f64 {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_arch = "wasm32")]
+pub fn now_ms() -> f64 {
+    use std::sync::LazyLock;
+    use web_time::Instant;
+
+    static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+    EPOCH.elapsed().as_secs_f64() * 1000.0
+}
+
+#[cfg(not(any(target_os = "windows", target_arch = "wasm32")))]
 pub fn now_ms() -> f64 {
     use std::sync::LazyLock;
     use std::time::Instant;

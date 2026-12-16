@@ -24,7 +24,7 @@ pub(crate) const LIQUIFY_NOT_IN_CPU_MODE: &str =
 /// Per-call time budget for re-baking transformed tiles in view (keeps dragging responsive).
 const TRANSFORM_BAKE_BUDGET: std::time::Duration = std::time::Duration::from_millis(30);
 
-impl EngineThreadState {
+impl EngineCore {
     #[inline]
     pub(super) fn is_cpu_mode(&self) -> bool {
         self.cpu.is_some()
@@ -310,7 +310,7 @@ impl EngineThreadState {
                     None => Err("No active transform session".to_string()),
                 };
                 if res.is_ok() {
-                    let deadline = std::time::Instant::now() + TRANSFORM_BAKE_BUDGET;
+                    let deadline = Instant::now() + TRANSFORM_BAKE_BUDGET;
                     self.cpu_bake_visible_transform(deadline);
                 }
                 self.dirty = true;
@@ -483,7 +483,7 @@ impl EngineThreadState {
     }
 
     /// Re-bakes transformed tiles in view until `deadline`. Returns `true` while some remain.
-    fn cpu_bake_visible_transform(&mut self, deadline: std::time::Instant) -> bool {
+    fn cpu_bake_visible_transform(&mut self, deadline: Instant) -> bool {
         let has_stale = self
             .cpu
             .as_ref()
@@ -924,10 +924,10 @@ impl EngineThreadState {
         }
 
         // Final pixels of every touched tile, recomputed from the untouched base tiles.
-        let t_readback = std::time::Instant::now();
+        let t_readback = Instant::now();
         let final_tiles = stroke.commit_all_tiles();
         add_elapsed_ns(&self.perf_counters.ns_commit_readback, t_readback);
-        let t_apply = std::time::Instant::now();
+        let t_apply = Instant::now();
 
         struct Post {
             doc_id: String,
@@ -1129,14 +1129,14 @@ impl EngineThreadState {
 
     /// CPU replacement of `render_and_present`.
     pub(super) fn cpu_render_and_present(&mut self) {
-        let t_frame = std::time::Instant::now();
+        let t_frame = Instant::now();
         let frame_start_ms = clock::now_ms();
 
         self.cpu_apply_live_stroke_tiles();
         self.frame_dirty_doc_bounds = None;
         // Tiles of an active transform that scrolled into view (or did not fit the last budget).
         let transform_tiles_left =
-            self.cpu_bake_visible_transform(std::time::Instant::now() + TRANSFORM_BAKE_BUDGET);
+            self.cpu_bake_visible_transform(Instant::now() + TRANSFORM_BAKE_BUDGET);
 
         let params = self.cpu_view_params();
         let cursor = self.cpu_cursor_overlay();
@@ -1146,7 +1146,7 @@ impl EngineThreadState {
             }
         }
 
-        let t_render = std::time::Instant::now();
+        let t_render = Instant::now();
         let result = {
             let mgr = self.documents.read();
             let scratch = Arc::clone(mgr.scratch_backend());

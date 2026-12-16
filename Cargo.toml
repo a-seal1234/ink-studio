@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/ink-engine",
+    "crates/ink-wasm-spike",
     "src-tauri",
 ]
 default-members = [

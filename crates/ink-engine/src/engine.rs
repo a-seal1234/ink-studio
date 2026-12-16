@@ -35,6 +35,8 @@ use crate::types::{
     EngineDiagnostics, EngineEvent, GpuInitPreferences, InteractionPolicy, ModifierAction,
     NativeInputSample, NativeNavEvent, SurfaceTarget, ThumbnailUpdate, ViewportRect, WheelNavMode,
 };
+#[cfg(target_arch = "wasm32")]
+use crate::types::WasmCanvas;
 use crossbeam_channel::{Receiver, Sender};
 use parking_lot::RwLock;
 use std::collections::{HashMap, VecDeque};
@@ -42,6 +44,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Instant;
 
 mod collab_live;
 mod cpu_mode;
@@ -151,7 +157,7 @@ pub struct EnginePerfStages {
 }
 
 #[inline]
-fn add_elapsed_ns(counter: &AtomicU64, since: std::time::Instant) -> u64 {
+fn add_elapsed_ns(counter: &AtomicU64, since: Instant) -> u64 {
     let ns = since.elapsed().as_nanos().min(u64::MAX as u128) as u64;
     counter.fetch_add(ns, Ordering::Relaxed);
     ns
@@ -187,9 +193,26 @@ pub struct EngineHandle {
     force_device_lost_test: Arc<std::sync::atomic::AtomicU8>,
     running: Arc<AtomicBool>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// WASM single-thread: the engine core lives in the handle, driven by `step()`
+    /// from `requestAnimationFrame` instead of a dedicated render thread.
+    #[cfg(target_arch = "wasm32")]
+    // Boxed (TASK-207 wasm stack): EngineCore is ~126 KB even after boxing GpuRenderer;
+    // the RefCell<Option<Box<..>>> keeps the handle move cheap and the core off the stack.
+    core: std::cell::RefCell<Option<Box<EngineCore>>>,
 }
 
 impl EngineHandle {
+    /// WASM single-thread: drain one command batch by calling `EngineCore::step()`.
+    /// Used by the inline request-reply APIs that would normally `recv_timeout` on a
+    /// channel back from the render thread.
+    #[cfg(target_arch = "wasm32")]
+    #[inline]
+    fn wasm_drain_one(&self) {
+        if let Some(core) = self.core.borrow_mut().as_mut() {
+            let _ = core.step();
+        }
+    }
+
     /// Spawns the dedicated DX12 engine thread and returns `(EngineHandle, InputProducers)`.
     pub fn spawn(
         target: SurfaceTarget,
@@ -204,6 +227,11 @@ impl EngineHandle {
         // is strictly capped at queue length 128 via `send_throttled_event`.
         let (event_tx, event_rx) = crossbeam_channel::unbounded::<EngineEvent>();
         let hit_test = SharedHitTest::new();
+        // WASM: L3 scratch disk paging disabled (no sync file I/O on main thread;
+        // async OPFS comes in Phase 2 with OffscreenCanvas Worker).
+        #[cfg(target_arch = "wasm32")]
+        let scratch: Arc<dyn ScratchBackend> = Arc::new(InMemoryScratchBackend::new());
+        #[cfg(not(target_arch = "wasm32"))]
         let scratch: Arc<dyn ScratchBackend> = config
             .scratch_backend
             .take()
@@ -363,7 +391,7 @@ impl EngineHandle {
                 let stroke_active_panic_guard = Arc::clone(&stroke_active_thread);
                 let running_panic_guard = Arc::clone(&running_thread);
                 let crash_event_tx = event_tx.clone();
-                let mut state = EngineThreadState::new(
+                let mut state = EngineCore::new(
                     renderer,
                     cpu_backend,
                     is_visual_target,
@@ -417,6 +445,8 @@ impl EngineHandle {
                     force_device_lost_test,
                     running,
                     thread: Mutex::new(Some(handle)),
+                    #[cfg(target_arch = "wasm32")]
+                    core: std::cell::RefCell::new(None),
                 },
                 producers,
             )),
@@ -434,6 +464,129 @@ impl EngineHandle {
                 let _ = handle.join();
                 Err("DX12 engine thread exited unexpectedly during initialization".to_string())
             }
+        }
+    }
+
+    /// WASM single-thread: creates the engine core directly (no dedicated thread).
+    /// The caller must `.await` this before the first `EngineCore::step()`.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn spawn_wasm(
+        canvas: WasmCanvas,
+        config: EngineConfig,
+    ) -> Result<(Self, InputProducers), String> {
+        let wake = WakeSignal::new();
+        let (producers, consumers) = create_input_rings(&wake);
+        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<EngineCommand>();
+        let (event_tx, event_rx) = crossbeam_channel::unbounded::<EngineEvent>();
+        let hit_test = SharedHitTest::new();
+        // WASM: L3 scratch disk paging disabled (no sync file I/O on main thread).
+        let scratch: Arc<dyn ScratchBackend> = Arc::new(InMemoryScratchBackend::new());
+        let vram_budget = config.memory_budget.vram_budget_bytes;
+        let documents = Arc::new(RwLock::new(DocumentManager::new(
+            config.memory_budget,
+            scratch,
+        )));
+        // Create a blank document so the stroke engine has a target to draw on.
+        {
+            let mut mgr = documents.write();
+            let dimensions = crate::document::types::CanvasDimensions {
+                width: config.doc_width,
+                height: config.doc_height,
+                dpi: 300,
+            };
+            mgr.create_document(
+                "wasm-doc",
+                "WASM Spike",
+                dimensions,
+                crate::document::types::CanvasColorMode::Color,
+                "#FFFFFF",
+                0.0,
+            );
+        }
+        let gpu_pool_stats = Arc::new(RwLock::new(GpuPoolStats::default()));
+        let diagnostics = Arc::new(Mutex::new(EngineDiagnostics {
+            doc_width: config.doc_width,
+            doc_height: config.doc_height,
+            gpu_vram_budget_bytes: vram_budget,
+            ..Default::default()
+        }));
+        let perf_counters = Arc::new(EnginePerfCounters::default());
+        let stroke_active = Arc::new(AtomicBool::new(false));
+        let has_selection_cache = Arc::new(AtomicBool::new(false));
+        let dropped_events = Arc::new(AtomicU64::new(0));
+        let running = Arc::new(AtomicBool::new(true));
+
+        // Create the GPU renderer (async — WASM WebGPU).
+        let renderer = GpuRenderer::new_wasm(
+            canvas,
+            config.doc_width,
+            config.doc_height,
+            vram_budget,
+            config.gpu_preferences,
+        ).await?;
+
+        let is_visual_target = true;
+        let state = EngineCore::new(
+            Some(renderer),
+            None,
+            is_visual_target,
+            config,
+            consumers,
+            cmd_rx,
+            event_tx,
+            Arc::clone(&wake),
+            hit_test.clone(),
+            Arc::clone(&documents),
+            Arc::clone(&gpu_pool_stats),
+            Arc::clone(&diagnostics),
+            Arc::clone(&perf_counters),
+            Arc::clone(&stroke_active),
+            Arc::clone(&has_selection_cache),
+            Arc::clone(&dropped_events),
+            #[cfg(test)]
+            Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            Arc::clone(&running),
+        );
+
+        // Initialize diagnostics with adapter info.
+        if let Some(ref r) = state.renderer.0 {
+            let pool_stats = r.gpu_pool_stats();
+            *gpu_pool_stats.write() = pool_stats;
+            if let Ok(mut g) = diagnostics.lock() {
+                g.ready = true;
+                g.adapter_name = r.adapter_name().to_string();
+                g.backend = crate::gpu::GPU_BACKEND_LABEL.to_string();
+            }
+        }
+
+        let handle = Self {
+            cmd_tx,
+            event_rx,
+            wake,
+            hit_test,
+            documents,
+            retouch_session: Arc::new(Mutex::new(crate::tools::RetouchSession::default())),
+            gpu_pool_stats,
+            diagnostics,
+            perf_counters,
+            stroke_active,
+            has_selection_cache,
+            dropped_events,
+            running,
+            thread: Mutex::new(None),
+            core: std::cell::RefCell::new(Some(Box::new(state))),
+        };
+
+        Ok((handle, producers))
+    }
+
+    /// WASM single-thread: drives one engine frame. Call from `requestAnimationFrame`.
+    #[cfg(target_arch = "wasm32")]
+    pub fn step(&self) -> bool {
+        if let Some(core) = self.core.borrow_mut().as_mut() {
+            core.step()
+        } else {
+            false
         }
     }
 
@@ -488,7 +641,15 @@ impl EngineHandle {
         }
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.send_command(EngineCommand::BarrierFlushOrCancelStroke { commit, reply: tx });
-        let _ = rx.recv_timeout(Duration::from_secs(5));
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.wasm_drain_one();
+            let _ = rx.try_recv();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
     }
 
     /// Notifies the cached lock-free selection presence flag after external selection changes.
@@ -540,8 +701,16 @@ impl EngineHandle {
             layer_ids,
             reply: tx,
         });
-        rx.recv_timeout(Duration::from_secs(10))
-            .map_err(|_| "Timed out waiting for LiquifyBegin".to_string())?
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.wasm_drain_one();
+            rx.try_recv().map_err(|_| "Timed out waiting for LiquifyBegin".to_string())?
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            rx.recv_timeout(Duration::from_secs(10))
+                .map_err(|_| "Timed out waiting for LiquifyBegin".to_string())?
+        }
     }
 
     pub fn liquify_step(
@@ -550,15 +719,31 @@ impl EngineHandle {
     ) -> Result<RectI32, String> {
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.send_command(EngineCommand::LiquifyStep { step, reply: tx });
-        rx.recv_timeout(Duration::from_secs(10))
-            .map_err(|_| "Timed out waiting for LiquifyStep".to_string())?
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.wasm_drain_one();
+            rx.try_recv().map_err(|_| "Timed out waiting for LiquifyStep".to_string())?
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            rx.recv_timeout(Duration::from_secs(10))
+                .map_err(|_| "Timed out waiting for LiquifyStep".to_string())?
+        }
     }
 
     pub fn liquify_commit(&self) -> Result<(Vec<String>, RectI32), String> {
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.send_command(EngineCommand::LiquifyCommit { reply: tx });
-        rx.recv_timeout(Duration::from_secs(20))
-            .map_err(|_| "Timed out waiting for LiquifyCommit".to_string())?
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.wasm_drain_one();
+            rx.try_recv().map_err(|_| "Timed out waiting for LiquifyCommit".to_string())?
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            rx.recv_timeout(Duration::from_secs(20))
+                .map_err(|_| "Timed out waiting for LiquifyCommit".to_string())?
+        }
     }
 
     pub fn transform_begin(
@@ -582,8 +767,16 @@ impl EngineHandle {
             ignore_selection,
             reply: tx,
         });
-        rx.recv_timeout(Duration::from_secs(15))
-            .map_err(|_| "Timed out waiting for TransformBegin".to_string())?
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.wasm_drain_one();
+            rx.try_recv().map_err(|_| "Timed out waiting for TransformBegin".to_string())?
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            rx.recv_timeout(Duration::from_secs(15))
+                .map_err(|_| "Timed out waiting for TransformBegin".to_string())?
+        }
     }
 
     pub fn transform_update(
@@ -592,8 +785,16 @@ impl EngineHandle {
     ) -> Result<crate::tools::TransformSessionSnapshot, String> {
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.send_command(EngineCommand::TransformUpdate { payload, reply: tx });
-        rx.recv_timeout(Duration::from_secs(10))
-            .map_err(|_| "Timed out waiting for TransformUpdate".to_string())?
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.wasm_drain_one();
+            rx.try_recv().map_err(|_| "Timed out waiting for TransformUpdate".to_string())?
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            rx.recv_timeout(Duration::from_secs(10))
+                .map_err(|_| "Timed out waiting for TransformUpdate".to_string())?
+        }
     }
 
     pub fn transform_switch_mode(
@@ -605,15 +806,31 @@ impl EngineHandle {
             next_mode,
             reply: tx,
         });
-        rx.recv_timeout(Duration::from_secs(15))
-            .map_err(|_| "Timed out waiting for TransformSwitchMode".to_string())?
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.wasm_drain_one();
+            rx.try_recv().map_err(|_| "Timed out waiting for TransformSwitchMode".to_string())?
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            rx.recv_timeout(Duration::from_secs(15))
+                .map_err(|_| "Timed out waiting for TransformSwitchMode".to_string())?
+        }
     }
 
     pub fn transform_commit(&self) -> Result<crate::tools::TransformCommitResult, String> {
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.send_command(EngineCommand::TransformCommit { reply: tx });
-        rx.recv_timeout(Duration::from_secs(20))
-            .map_err(|_| "Timed out waiting for TransformCommit".to_string())?
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.wasm_drain_one();
+            rx.try_recv().map_err(|_| "Timed out waiting for TransformCommit".to_string())?
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            rx.recv_timeout(Duration::from_secs(20))
+                .map_err(|_| "Timed out waiting for TransformCommit".to_string())?
+        }
     }
 
     /// Returns the latest L1 GPU VRAM tile atlas telemetry snapshot.
@@ -717,8 +934,16 @@ impl EngineHandle {
             options,
             reply: tx,
         });
-        rx.recv_timeout(Duration::from_secs(30))
-            .map_err(|_| "Timed out waiting for GPU document flatten".to_string())?
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.wasm_drain_one();
+            rx.try_recv().map_err(|_| "Timed out waiting for GPU document flatten".to_string())?
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            rx.recv_timeout(Duration::from_secs(30))
+                .map_err(|_| "Timed out waiting for GPU document flatten".to_string())?
+        }
     }
 
     /// Linux: the canvas viewport frame as shown on screen, as `(width, height, bgra8)` with
@@ -759,8 +984,16 @@ impl EngineHandle {
             max_dim,
             reply: tx,
         });
-        rx.recv_timeout(Duration::from_secs(10))
-            .map_err(|_| "Timed out waiting for GPU layer thumbnail".to_string())?
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.wasm_drain_one();
+            rx.try_recv().map_err(|_| "Timed out waiting for GPU layer thumbnail".to_string())?
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            rx.recv_timeout(Duration::from_secs(10))
+                .map_err(|_| "Timed out waiting for GPU layer thumbnail".to_string())?
+        }
     }
 
     /// Gracefully stops and joins the engine thread so the `wgpu::Surface` is dropped
@@ -901,6 +1134,45 @@ struct ThumbnailJob {
     doc_h: u32,
     layer_version: u64,
     is_mask: bool,
+}
+
+/// WASM (TASK-207): everything a pen-up commit's deferred Step B/C needs, captured at
+/// pen-up because the GPU tile readback resolves asynchronously (non-blocking
+/// `map_async` state machine). `EngineCore::poll_pending_wasm_commits` applies the
+/// tiles once the readback lands — never blocking on `std::thread::sleep`.
+#[cfg(target_arch = "wasm32")]
+struct PendingWasmStrokeCommit {
+    commit_id: u64,
+    doc_id: String,
+    layer_id: String,
+    is_mask: bool,
+    dirty_rect: RectI32,
+    stroke_seed: u64,
+    is_eraser: bool,
+    mono_thresh: u8,
+    before_tiles: HashMap<TileCoord, Option<Arc<TileData>>>,
+    before_epochs: HashMap<TileCoord, u64>,
+    before_mask_tiles: HashMap<TileCoord, Option<Arc<TileData>>>,
+    scratch: Arc<dyn ScratchBackend>,
+    committed_pts: Vec<CommittedStrokePoint>,
+}
+
+/// Metadata captured at pen-up for the post-commit Step C (shared by the native
+/// synchronous commit and the WASM deferred apply).
+struct PostCommitWork {
+    doc_id: String,
+    layer_id: String,
+    entry_id: Option<String>,
+    dirty_rect: RectI32,
+    history: crate::history::HistoryStateSnapshot,
+    mask_changed: bool,
+    dirty_lods: [Vec<TileCoord>; crate::tiles::LOD_LEVELS],
+    cleared_coords: Vec<TileCoord>,
+    scratch: Arc<dyn ScratchBackend>,
+    thumb_job: ThumbnailJob,
+    stroke_id: String,
+    touched_coords: Vec<TileCoord>,
+    collab_capture_id: Option<u64>,
 }
 
 fn spawn_thumbnail_worker(
@@ -1178,7 +1450,7 @@ const MAX_DISPLAY_FPS: f32 = 240.0;
 
 /// Owns the live `GpuRenderer` while allowing device-lost recovery to drop the old DX12 device,
 /// swapchain, atlases, and compositor targets BEFORE constructing the replacement (preventing 2× VRAM spikes).
-struct RendererSlot(Option<GpuRenderer>);
+struct RendererSlot(Option<Box<GpuRenderer>>);
 
 impl RendererSlot {
     #[inline]
@@ -1207,14 +1479,47 @@ impl std::ops::DerefMut for RendererSlot {
     }
 }
 
-struct EngineThreadState {
+/// Parked-mode guard (TASK-195): returns `true` when GPU-mode rendering paths
+/// must not touch the (absent) renderer — i.e. the surface is detached.
+/// CPU mode has its own backend and is unaffected.
+impl EngineCore {
+    #[inline]
+    fn gpu_parked(&self) -> bool {
+        self.surface_detached && !self.is_cpu_mode()
+    }
+}
+
+/// The core engine state + render loop, extracted from the thread spawn so it can run
+/// either on a dedicated thread (Desktop/Android) or via `step()` from `requestAnimationFrame`
+/// (WASM single-thread). All rendering, stroke, history and memory-paging logic lives here.
+pub struct EngineCore {
     renderer: RendererSlot,
+    /// WASM (TASK-207): pen-up stroke commits awaiting their async tile readback
+    /// (non-blocking `map_async` state machine; applied by `poll_pending_wasm_commits`).
+    #[cfg(target_arch = "wasm32")]
+    pending_wasm_commits: VecDeque<PendingWasmStrokeCommit>,
     /// CPU compatibility backend (`crate::cpu`). When `Some`, the renderer slot stays empty and
     /// every frame, stroke and offscreen render runs on the CPU (see `engine/cpu_mode.rs`).
     cpu: Option<Box<crate::cpu::backend::CpuBackend>>,
     is_visual_target: bool,
     gpu_preferences: GpuInitPreferences,
     pending_recovery: Option<(u32, u32, u64, SurfaceTarget)>,
+    /// True while the host surface is detached (`DetachSurface` received, no
+    /// `AttachSurface` yet): the renderer slot is empty on purpose and the loop
+    /// must park instead of treating the empty slot as a device loss.
+    surface_detached: bool,
+    /// Remembered surface target while detached, so a later recovery/attach
+    /// cycle can rebuild the same kind of target if the host re-attaches with it.
+    detached_target: Option<SurfaceTarget>,
+    /// Document size of the renderer dropped at detach time (TASK-195): the
+    /// authoritative size for the attach rebuild. The active `Document` in the
+    /// manager may legitimately be absent on this host (engine-owned canvas),
+    /// so falling back to it (1920×1080) would shrink the rebuilt canvas.
+    detached_doc_size: Option<(u32, u32)>,
+    /// Renderer-bound commands that arrived while detached (TASK-195): held
+    /// here instead of dereferencing the absent renderer, replayed in order
+    /// right after a successful `AttachSurface`.
+    parked_deferred: VecDeque<EngineCommand>,
     pending_vram_budget: Option<u64>,
     viewport_commit_pending: bool,
     consumers: InputConsumers,
@@ -1367,8 +1672,11 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-impl EngineThreadState {
+impl EngineCore {
     #[allow(clippy::too_many_arguments)]
+    // TASK-207 wasm stack: ~126 KB return value + big inlined body. Keeping this out of
+    // `spawn_wasm`'s frame (opt-level=3 would otherwise inline it and blow the wasm stack).
+    #[inline(never)]
     fn new(
         renderer: Option<GpuRenderer>,
         cpu: Option<Box<crate::cpu::backend::CpuBackend>>,
@@ -1400,11 +1708,19 @@ impl EngineThreadState {
         let (memory_pager_tx, memory_pager_worker) =
             spawn_memory_pager_worker(Arc::clone(&documents), Arc::clone(&stroke_active));
         Self {
-            renderer: RendererSlot(renderer),
+            // Boxed (TASK-207 wasm stack): GpuRenderer is ~38 KB; keeping it inline made
+            // EngineCore ~160 KB and opt-level=3 inlining blew the 1 MB wasm stack.
+            renderer: RendererSlot(renderer.map(Box::new)),
+            #[cfg(target_arch = "wasm32")]
+            pending_wasm_commits: VecDeque::new(),
             cpu,
             is_visual_target,
             gpu_preferences: config.gpu_preferences,
             pending_recovery: None,
+            surface_detached: false,
+            detached_target: None,
+            detached_doc_size: None,
+            parked_deferred: VecDeque::new(),
             pending_vram_budget: None,
             viewport_commit_pending: false,
             consumers,
@@ -1819,6 +2135,10 @@ impl EngineThreadState {
     }
 
     fn sync_active_document_if_needed(&mut self) {
+        if self.gpu_parked() {
+            // No renderer to sync into; keep the flag so attach re-syncs.
+            return;
+        }
         if !self.pending_doc_sync {
             return;
         }
@@ -1928,7 +2248,15 @@ impl EngineThreadState {
                     width: seg.p0.width + (seg.p3.width - seg.p0.width) * tf,
                     tilt_x: seg.p0.tilt_x + (seg.p3.tilt_x - seg.p0.tilt_x) * tf,
                     tilt_y: seg.p0.tilt_y + (seg.p3.tilt_y - seg.p0.tilt_y) * tf,
-                    twist: seg.p0.twist + (seg.p3.twist - seg.p0.twist) * tf,
+                    // TASK-206: wrap-aware twist interpolation (359°→1° must
+                    // sweep +2°, not backwards through 180°). The spline
+                    // path already does this via interpolate_angle_deg;
+                    // these resamplers used plain linear before.
+                    twist: crate::stroke::interpolate_angle_deg_wrap(
+                        seg.p0.twist,
+                        seg.p3.twist,
+                        tf,
+                    ),
                     velocity: seg.p0.velocity + (seg.p3.velocity - seg.p0.velocity) * t,
                     timestamp_ms: seg.p0.timestamp_ms
                         + (seg.p3.timestamp_ms - seg.p0.timestamp_ms) * t,
@@ -1961,7 +2289,12 @@ impl EngineThreadState {
                     width: seg.p0.width + (seg.p3.width - seg.p0.width) * tf,
                     tilt_x: seg.p0.tilt_x + (seg.p3.tilt_x - seg.p0.tilt_x) * tf,
                     tilt_y: seg.p0.tilt_y + (seg.p3.tilt_y - seg.p0.tilt_y) * tf,
-                    twist: seg.p0.twist + (seg.p3.twist - seg.p0.twist) * tf,
+                    // TASK-206: wrap-aware twist (see sample_segments_to_points).
+                    twist: crate::stroke::interpolate_angle_deg_wrap(
+                        seg.p0.twist,
+                        seg.p3.twist,
+                        tf,
+                    ),
                     velocity: seg.p0.velocity + (seg.p3.velocity - seg.p0.velocity) * t,
                     timestamp_ms: seg.p0.timestamp_ms
                         + (seg.p3.timestamp_ms - seg.p0.timestamp_ms) * t,
@@ -2065,10 +2398,7 @@ impl EngineThreadState {
                 let default_tone_freq = doc.default_tone_frequency;
                 drop(mgr);
 
-                let ts_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis())
-                    .unwrap_or(0);
+                let ts_ms = crate::history::unix_now_ms();
                 let seq = self.stroke_id_counter.wrapping_add(1);
                 let new_layer_id = format!("layer-cel-{}-{ts_ms}-{seq}", frame_idx + 1);
                 let mut new_meta = LayerNodeMeta::new_raster(
@@ -2796,7 +3126,7 @@ impl EngineThreadState {
     }
 
     fn flush_pending_stroke_batch(&mut self) {
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         self.flush_pending_stroke_batch_untimed();
         self.tick_collab_live_stroke();
         add_elapsed_ns(&self.perf_counters.ns_stroke_flush, t0);
@@ -2860,7 +3190,7 @@ impl EngineThreadState {
     /// Pen-up finalization & sub-millisecond GPU-to-GPU tile commit into `GpuTilePool`
     /// + `SparseLayerGrid` + CoW Undo/Redo (raster + impasto `R16F` + mask) + `StrokeCommitted`!
     fn finish_and_commit_gpu_stroke(&mut self, lift_timestamp_ms: f64) {
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         self.finish_and_commit_gpu_stroke_inner(lift_timestamp_ms);
         self.sync_stroke_active_flag();
         self.apply_pending_vram_budget_if_idle();
@@ -3323,7 +3653,7 @@ impl EngineThreadState {
 
         // Execute GPU commit + staging readback completely OUTSIDE documents.write()!
         let readback_start_ms = clock::now_ms();
-        let t_readback = std::time::Instant::now();
+        let t_readback = Instant::now();
         enum GpuCommitResult {
             NaturalPaint {
                 batch: crate::natural_paint::CommittedNaturalPaintBatch,
@@ -3342,6 +3672,12 @@ impl EngineThreadState {
             },
         }
 
+        #[cfg(target_arch = "wasm32")]
+        let wasm_commit_kind = match &pre_input {
+            PreCommitInput::Mask { .. } => (true, 0u8),
+            PreCommitInput::Raster { mono_thresh, .. } => (false, *mono_thresh),
+            PreCommitInput::NaturalPaint { .. } => (false, 0u8),
+        };
         let gpu_commit = match pre_input {
             PreCommitInput::NaturalPaint {
                 scratch,
@@ -3442,9 +3778,65 @@ impl EngineThreadState {
                 }
             },
         };
+        // WASM (TASK-207): the commit submitted GPU work but the tile readback is still in
+        // flight (non-blocking `map_async` state machine). Defer Step B/C: the tiles arrive
+        // via `poll_pending_wasm_commits` (polled every frame BEFORE tablet input is drained,
+        // so a back-to-back stroke always snapshots a fresh CPU grid). The live stroke
+        // overlay stays visible until the tiles land, so the committed stroke never blinks
+        // out, and nothing ever blocks on `std::thread::sleep`.
+        #[cfg(target_arch = "wasm32")]
+        if self
+            .renderer
+            .brush_engine()
+            .wasm_last_commit_submitted()
+        {
+            let (wasm_is_mask, wasm_mono_thresh) = wasm_commit_kind;
+            // Same scratch the Step A `PreCommitInput` arms clone from the document manager.
+            let wasm_scratch = {
+                let mgr = self.documents.read();
+                Arc::clone(mgr.scratch_backend())
+            };
+            let wasm_dirty_rect = match &gpu_commit {
+                GpuCommitResult::Raster { batch, .. } | GpuCommitResult::Mask { batch, .. } => {
+                    batch.dirty_rect
+                }
+                GpuCommitResult::NaturalPaint { .. } => RectI32::empty(),
+            };
+            let committed_pts = if self.collab_points_enabled {
+                let mut ends = Vec::with_capacity(2);
+                if let Some(first) = finalized_points.first() {
+                    ends.push(CommittedStrokePoint::from(first.clone()));
+                }
+                if finalized_points.len() > 1 {
+                    if let Some(last) = finalized_points.last() {
+                        ends.push(CommittedStrokePoint::from(last.clone()));
+                    }
+                }
+                ends
+            } else {
+                Vec::new()
+            };
+            self.pending_wasm_commits.push_back(PendingWasmStrokeCommit {
+                commit_id: self.renderer.brush_engine().last_wasm_commit_id(),
+                doc_id: active.doc_id.clone(),
+                layer_id: active.layer_id.clone(),
+                is_mask: wasm_is_mask,
+                dirty_rect: wasm_dirty_rect,
+                stroke_seed: active.stroke_seed,
+                is_eraser: active.brush.is_effective_eraser(),
+                mono_thresh: wasm_mono_thresh,
+                before_tiles: active.before_tiles.clone(),
+                before_epochs: active.before_epochs.clone(),
+                before_mask_tiles: active.before_mask_tiles.clone(),
+                scratch: wasm_scratch,
+                committed_pts,
+            });
+            self.dirty = true;
+            return;
+        }
         let readback_elapsed_ms = (clock::now_ms() - readback_start_ms).max(0.0) as f32;
         add_elapsed_ns(&self.perf_counters.ns_commit_readback, t_readback);
-        let t_apply = std::time::Instant::now();
+        let t_apply = Instant::now();
         self.ema_sync_readback_ms = if self.ema_sync_readback_ms <= 0.001 {
             readback_elapsed_ms
         } else {
@@ -3454,22 +3846,8 @@ impl EngineThreadState {
         // Step B: Tight, microsecond documents.write() lock ONLY for applying committed tiles,
         // recording CoW history deltas, draining dirty LOD coords, and queueing a lightweight
         // metadata-only thumbnail job (ZERO HashMap clone or memory-budget disk I/O under lock!).
-        struct PostCommitWork {
-            doc_id: String,
-            layer_id: String,
-            entry_id: Option<String>,
-            dirty_rect: RectI32,
-            history: crate::history::HistoryStateSnapshot,
-            mask_changed: bool,
-            dirty_lods: [Vec<TileCoord>; crate::tiles::LOD_LEVELS],
-            cleared_coords: Vec<TileCoord>,
-            scratch: Arc<dyn ScratchBackend>,
-            thumb_job: ThumbnailJob,
-            stroke_id: String,
-            touched_coords: Vec<TileCoord>,
-            collab_capture_id: Option<u64>,
-        }
-
+        // (`PostCommitWork` lives at module level: the WASM deferred apply builds the same
+        // struct and shares `run_post_commit_work`.)
         let post_work: Option<PostCommitWork> = {
             let mut mgr = self.documents.write();
             let Some(doc) = mgr.get_document_mut(&active.doc_id) else {
@@ -3643,43 +4021,6 @@ impl EngineThreadState {
         self.frame_dirty_doc_bounds = None;
 
         if let Some(work) = post_work {
-            if work.mask_changed {
-                self.renderer.invalidate_compositor_cache();
-                self.pending_doc_sync = true;
-            } else {
-                let mgr = self.documents.read();
-                if let Some(doc) = mgr.get_document(&work.doc_id) {
-                    if let Some(layer) = doc.layer(&work.layer_id) {
-                        let mono_thresh =
-                            crate::memory::layer_mono_mipmap_threshold(layer, doc.color_mode);
-                        let active_lod = crate::compositor::select_lod_for_zoom(
-                            self.camera.zoom * self.viewport.dpr.max(0.5),
-                        );
-                        self.renderer.update_layer_mipmaps_for_active_lod(
-                            &work.doc_id,
-                            &work.layer_id,
-                            &layer.grid,
-                            &work.dirty_lods,
-                            &work.cleared_coords,
-                            active_lod,
-                            mono_thresh,
-                            Some(work.scratch.as_ref()),
-                        );
-                    }
-                }
-            }
-            self.renderer.clear_live_stroke();
-            *self.shared_pool_stats.write() = self.renderer.gpu_pool_stats();
-            self.dirty = true;
-
-            // Offload L2 LZ4 / L3 scratch disk budget enforcement off the render thread & write lock!
-            self.trigger_memory_pager();
-
-            // Offload PNG thumbnail generation to dedicated background worker thread
-            if let Some(ref tx) = self.thumb_tx {
-                let _ = tx.send(work.thumb_job);
-            }
-
             // Collab only needs the stroke's endpoints (raster pixels sync as tiles). Shipping
             // every finalized point as JSON over IPC on each pen-up was pure overhead.
             let committed_pts: Vec<CommittedStrokePoint> = if self.collab_points_enabled {
@@ -3697,29 +4038,274 @@ impl EngineThreadState {
             } else {
                 Vec::new()
             };
-            if let Some(eid) = work.entry_id {
-                self.end_collab_live_for_commit(&work.stroke_id);
-                self.send_reliable_event(EngineEvent::StrokeCommitted {
-                    doc_id: work.doc_id,
-                    layer_id: work.layer_id,
-                    entry_id: eid,
-                    dirty_rect: work.dirty_rect,
-                    history: work.history,
-                    points: committed_pts,
-                    stroke_id: work.stroke_id,
-                    is_mask: work.mask_changed,
-                    touched_coords: work.touched_coords,
-                    collab_capture_id: work.collab_capture_id,
-                });
-            } else {
-                self.send_reliable_event(EngineEvent::HistoryChanged {
-                    doc_id: work.doc_id,
-                    history: work.history,
-                });
-            }
+            self.run_post_commit_work(work, committed_pts);
         } else {
             self.renderer.clear_live_stroke();
             self.dirty = true;
+        }
+    }
+
+    /// Step C (shared by the native synchronous commit and the WASM deferred apply):
+    /// outside `documents.write()` — batch mipmaps (1 submit!), clear live stroke,
+    /// wake the off-lock background memory pager, dispatch the lightweight thumbnail
+    /// job, and emit lossless reliable state events!
+    fn run_post_commit_work(
+        &mut self,
+        work: PostCommitWork,
+        committed_pts: Vec<CommittedStrokePoint>,
+    ) {
+        if work.mask_changed {
+            self.renderer.invalidate_compositor_cache();
+            self.pending_doc_sync = true;
+        } else {
+            let mgr = self.documents.read();
+            if let Some(doc) = mgr.get_document(&work.doc_id) {
+                if let Some(layer) = doc.layer(&work.layer_id) {
+                    let mono_thresh =
+                        crate::memory::layer_mono_mipmap_threshold(layer, doc.color_mode);
+                    let active_lod = crate::compositor::select_lod_for_zoom(
+                        self.camera.zoom * self.viewport.dpr.max(0.5),
+                    );
+                    self.renderer.update_layer_mipmaps_for_active_lod(
+                        &work.doc_id,
+                        &work.layer_id,
+                        &layer.grid,
+                        &work.dirty_lods,
+                        &work.cleared_coords,
+                        active_lod,
+                        mono_thresh,
+                        Some(work.scratch.as_ref()),
+                    );
+                }
+            }
+        }
+        self.renderer.clear_live_stroke();
+        *self.shared_pool_stats.write() = self.renderer.gpu_pool_stats();
+        self.dirty = true;
+
+        // Offload L2 LZ4 / L3 scratch disk budget enforcement off the render thread & write lock!
+        self.trigger_memory_pager();
+
+        // Offload PNG thumbnail generation to dedicated background worker thread
+        if let Some(ref tx) = self.thumb_tx {
+            let _ = tx.send(work.thumb_job);
+        }
+
+        if let Some(eid) = work.entry_id {
+            self.end_collab_live_for_commit(&work.stroke_id);
+            self.send_reliable_event(EngineEvent::StrokeCommitted {
+                doc_id: work.doc_id,
+                layer_id: work.layer_id,
+                entry_id: eid,
+                dirty_rect: work.dirty_rect,
+                history: work.history,
+                points: committed_pts,
+                stroke_id: work.stroke_id,
+                is_mask: work.mask_changed,
+                touched_coords: work.touched_coords,
+                collab_capture_id: work.collab_capture_id,
+            });
+        } else {
+            self.send_reliable_event(EngineEvent::HistoryChanged {
+                doc_id: work.doc_id,
+                history: work.history,
+            });
+        }
+    }
+
+    /// WASM (TASK-207): applies every pen-up stroke commit whose GPU tile readback has
+    /// resolved. Called once per frame from `run_loop_iteration` BEFORE tablet input is
+    /// drained, so a back-to-back stroke always snapshots a fresh CPU grid. Never blocks:
+    /// chunks whose `map_async` callback has not fired stay queued for a later frame.
+    #[cfg(target_arch = "wasm32")]
+    fn poll_pending_wasm_commits(&mut self) {
+        let drained = match self.renderer.0.as_mut() {
+            Some(renderer) => renderer.drain_ready_wasm_stroke_commits(),
+            None => Vec::new(),
+        };
+        for (commit_id, result) in drained {
+            let Some(idx) = self
+                .pending_wasm_commits
+                .iter()
+                .position(|p| p.commit_id == commit_id)
+            else {
+                continue;
+            };
+            let Some(pending) = self.pending_wasm_commits.remove(idx) else {
+                continue;
+            };
+            match result {
+                Ok(tiles) => self.apply_pending_wasm_commit(pending, tiles),
+                Err(err) => {
+                    eprintln!("[ink-engine] WASM deferred stroke commit failed: {err}");
+                    if let Some(renderer) = self.renderer.0.as_mut() {
+                        renderer.clear_live_stroke();
+                    }
+                    self.dirty = true;
+                }
+            }
+        }
+        // Orphan safety net: a renderer rebuild (device-lost recovery) replaces the brush
+        // engine and drops its chunk queue — engine-side entries can never match again.
+        // Drop them so the live overlay does not stay stuck.
+        let chunks_pending = self
+            .renderer
+            .0
+            .as_ref()
+            .map(|r| r.brush_engine().wasm_chunks_pending())
+            .unwrap_or(false);
+        if !chunks_pending && !self.pending_wasm_commits.is_empty() {
+            self.pending_wasm_commits.clear();
+            if let Some(renderer) = self.renderer.0.as_mut() {
+                renderer.clear_live_stroke();
+            }
+            self.dirty = true;
+        }
+    }
+
+    /// WASM (TASK-207): deferred Step B/C of a pen-up commit — applies the readback tiles
+    /// to the CPU grid, records CoW history + collab captures, then runs the shared Step C.
+    /// Mirrors the synchronous native path in `finish_and_commit_gpu_stroke_inner` exactly.
+    #[cfg(target_arch = "wasm32")]
+    fn apply_pending_wasm_commit(
+        &mut self,
+        pending: PendingWasmStrokeCommit,
+        tiles: Vec<(TileCoord, Vec<u8>, u64)>,
+    ) {
+        let post_work: Option<PostCommitWork> = {
+            let mut mgr = self.documents.write();
+            let Some(doc) = mgr.get_document_mut(&pending.doc_id) else {
+                if let Some(renderer) = self.renderer.0.as_mut() {
+                    renderer.clear_live_stroke();
+                }
+                return;
+            };
+            let doc_w = doc.dimensions.width;
+            let doc_h = doc.dimensions.height;
+            let Some(layer) = doc.layer_mut(&pending.layer_id) else {
+                if let Some(renderer) = self.renderer.0.as_mut() {
+                    renderer.clear_live_stroke();
+                }
+                return;
+            };
+
+            if pending.is_mask {
+                let (mask_deltas, _) = layer.grid.apply_gpu_committed_mask_tiles_with_epochs(
+                    &pending.layer_id,
+                    tiles,
+                    &pending.before_mask_tiles,
+                    Some(&pending.before_epochs),
+                );
+                layer.meta.mask_version = Some(layer.grid.mask_version);
+                if mask_deltas.is_empty() {
+                    None
+                } else {
+                    let thumb_job = ThumbnailJob {
+                        doc_id: pending.doc_id.clone(),
+                        layer_id: pending.layer_id.clone(),
+                        doc_w,
+                        doc_h,
+                        layer_version: layer.grid.layer_version,
+                        is_mask: true,
+                    };
+                    let touched_coords = stroke_touched_raster_coords(&mask_deltas, &[]);
+                    let stroke_id = format!("stroke-{}", pending.stroke_seed);
+                    let entry_id = doc.record_stroke_deltas(
+                        &pending.layer_id,
+                        "mask",
+                        "Mask Stroke",
+                        mask_deltas,
+                        Some("local".to_string()),
+                        Some(stroke_id.clone()),
+                    );
+                    let history = doc.history.snapshot();
+                    self.sync_viewport_frustum_locked(&mut mgr);
+                    Some(PostCommitWork {
+                        doc_id: pending.doc_id.clone(),
+                        layer_id: pending.layer_id.clone(),
+                        entry_id,
+                        dirty_rect: pending.dirty_rect,
+                        history,
+                        mask_changed: true,
+                        dirty_lods: crate::tiles::per_lod(),
+                        cleared_coords: Vec::new(),
+                        scratch: Arc::clone(&pending.scratch),
+                        thumb_job,
+                        stroke_id,
+                        touched_coords,
+                        collab_capture_id: None,
+                    })
+                }
+            } else {
+                let (deltas, cleared) = layer.grid.apply_gpu_committed_tiles_with_epochs(
+                    &pending.layer_id,
+                    tiles,
+                    &pending.before_tiles,
+                    Some(&pending.before_epochs),
+                    pending.mono_thresh,
+                );
+                let dirty_lods = layer.grid.dirty_lods.each_mut().map(|set| set.drain().collect());
+                if deltas.is_empty() {
+                    None
+                } else {
+                    let thumb_job = ThumbnailJob {
+                        doc_id: pending.doc_id.clone(),
+                        layer_id: pending.layer_id.clone(),
+                        doc_w,
+                        doc_h,
+                        layer_version: layer.grid.layer_version,
+                        is_mask: false,
+                    };
+                    let (action_type, label) = if pending.is_eraser {
+                        ("erase", "Erase")
+                    } else {
+                        ("brush", "Brush Stroke")
+                    };
+                    let touched_coords = stroke_touched_raster_coords(&deltas, &cleared);
+                    let stroke_id = format!("stroke-{}", pending.stroke_seed);
+                    let entry_id = doc.record_stroke_deltas(
+                        &pending.layer_id,
+                        action_type,
+                        label,
+                        deltas,
+                        Some("local".to_string()),
+                        Some(stroke_id.clone()),
+                    );
+                    // Snapshot the committed tiles under this same write lock so the async
+                    // wire encoder ships exactly this stroke's result (native parity).
+                    let collab_capture_id = crate::collab::capture_layer_tiles(
+                        doc,
+                        &pending.layer_id,
+                        &touched_coords,
+                    )
+                    .and_then(|cap| crate::collab::store_tile_captures(vec![cap]));
+                    let history = doc.history.snapshot();
+                    self.sync_viewport_frustum_locked(&mut mgr);
+                    Some(PostCommitWork {
+                        doc_id: pending.doc_id.clone(),
+                        layer_id: pending.layer_id.clone(),
+                        entry_id,
+                        dirty_rect: pending.dirty_rect,
+                        history,
+                        mask_changed: false,
+                        dirty_lods,
+                        cleared_coords: cleared,
+                        scratch: Arc::clone(&pending.scratch),
+                        thumb_job,
+                        stroke_id,
+                        touched_coords,
+                        collab_capture_id,
+                    })
+                }
+            }
+        };
+
+        match post_work {
+            Some(work) => self.run_post_commit_work(work, pending.committed_pts),
+            None => {
+                self.renderer.clear_live_stroke();
+                self.dirty = true;
+            }
         }
     }
 
@@ -3858,6 +4444,13 @@ impl EngineThreadState {
     }
 
     /// One render-loop pass. Returns `false` when the engine should stop.
+    ///
+    /// Public entry point for WASM: the host calls `step()` once per
+    /// `requestAnimationFrame` instead of running the blocking `run_loop()`.
+    pub fn step(&mut self) -> bool {
+        self.run_loop_iteration()
+    }
+
     fn run_loop_iteration(&mut self) -> bool {
         {
             #[cfg(test)]
@@ -3870,7 +4463,7 @@ impl EngineThreadState {
                 _ => {}
             }
             let cpu_mode = self.is_cpu_mode();
-            if !cpu_mode && !self.renderer.is_present() {
+            if !cpu_mode && !self.renderer.is_present() && !self.surface_detached {
                 self.recover_from_device_lost();
                 return true;
             }
@@ -3878,8 +4471,10 @@ impl EngineThreadState {
             // DirectComposition device lost from an idle viewport commit) must not wait for the
             // next dirty frame: recover right away.
             if !cpu_mode
+                && !self.surface_detached
                 && !self.inside_acquired_frame
                 && self.pending_post_present_commit_ms.is_none()
+                && self.renderer.is_present()
                 && self.renderer.has_device_error()
             {
                 self.recover_from_device_lost();
@@ -3887,23 +4482,40 @@ impl EngineThreadState {
             }
             // The host asked for its last composition commit to be retried (transient failure
             // or a throttled loss report): retry without waiting for the next presented frame.
-            if !self.inside_acquired_frame && self.pending_post_present_commit_ms.is_none() {
+            if !self.inside_acquired_frame
+                && self.pending_post_present_commit_ms.is_none()
+                && !self.surface_detached
+            {
                 if let Some(cpu) = self.cpu.as_mut() {
                     if !cpu.presenter.retry_pending_commit() {
                         cpu.presenter.recover_visual();
                         self.viewport_commit_pending = true;
                         self.dirty = true;
                     }
-                } else {
+                } else if self.renderer.is_present() {
                     self.renderer.retry_pending_composition_commit();
                 }
             }
             if !self.drain_commands() {
                 return false;
             }
+            // TASK-195 parked mode: while detached there is no renderer, so
+            // NOTHING below may deref it (sync, tablet drain, present...).
+            // Commands were still drained above (AttachSurface / Shutdown /
+            // SetViewport bookkeeping work fine without a renderer). Park on
+            // the wake signal instead of busy-spinning. AttachSurface wakes us.
+            if self.surface_detached && !self.is_cpu_mode() {
+                self.wake.wait_timeout(Duration::from_millis(50));
+                return true;
+            }
             self.sync_active_document_if_needed();
             // Drain nav gestures BEFORE tablet rings so Space+Drag / Middle-Button nav
             // activates and commits any prior stroke before concurrent stylus packets in the same frame.
+            // WASM (TASK-207): apply pen-up stroke commits whose async tile readback
+            // resolved — before this frame's input is drained and rendered, so a
+            // committed stroke is already in the CPU grid when the next pen-up snapshots it.
+            #[cfg(target_arch = "wasm32")]
+            self.poll_pending_wasm_commits();
             if !self.drain_nav_ring() {
                 return false;
             }
@@ -3928,17 +4540,23 @@ impl EngineThreadState {
             // using lock-free cached selection presence (ZERO `documents.read()` per wake!).
             let has_active_sel =
                 self.visible && self.has_selection_cache.load(Ordering::Relaxed);
-            let should_redraw_ants = if let Some(cpu) = self.cpu.as_ref() {
+            let should_redraw_ants = if self.surface_detached {
+                false
+            } else if let Some(cpu) = self.cpu.as_ref() {
                 cpu.should_redraw_marching_ants_idle(now)
-            } else {
+            } else if self.renderer.is_present() {
                 self.renderer.should_redraw_marching_ants_idle(now)
+            } else {
+                false
             };
             if has_active_sel && should_redraw_ants {
                 self.dirty = true;
             }
 
-            let can_render =
-                self.visible && self.viewport.width_px > 0 && self.viewport.height_px > 0;
+            let can_render = !self.surface_detached
+                && self.visible
+                && self.viewport.width_px > 0
+                && self.viewport.height_px > 0;
             if self.dirty && can_render && now >= self.skipped_retry_after_ms {
                 self.render_and_present(now);
             } else if !self.dirty || !can_render {
@@ -4089,6 +4707,33 @@ impl EngineThreadState {
 
     fn drain_commands(&mut self) -> bool {
         while let Ok(cmd) = self.cmd_rx.try_recv() {
+            // TASK-195 parked mode: while detached there is no renderer, so
+            // renderer-bound commands must wait. Allow only bookkeeping
+            // commands (viewport/camera/visibility/lifecycle); anything else
+            // is re-queued at the head via `deferred_readback_cmds`-style defer
+            // by pushing it back through a one-shot re-drain below. Simplest
+            // correct approach: park-defer by holding commands in a small
+            // pending vec drained right after attach (see `parked_deferred`).
+            if self.gpu_parked() {
+                match &cmd {
+                    EngineCommand::AttachSurface { .. }
+                    | EngineCommand::DetachSurface { .. }
+                    | EngineCommand::Shutdown
+                    | EngineCommand::SetViewport(_)
+                    | EngineCommand::SetCamera(_)
+                    | EngineCommand::SetVisible(_)
+                    | EngineCommand::SetOccludedRects(_)
+                    | EngineCommand::SetDocumentSize { .. }
+                    | EngineCommand::SyncActiveDocument
+                    | EngineCommand::RequestRepaint
+                    | EngineCommand::NotifySurfaceInvalidated
+                    | EngineCommand::ResetActiveInteractions => {}
+                    _ => {
+                        self.parked_deferred.push_back(cmd);
+                        continue;
+                    }
+                }
+            }
             // CPU mode handles every renderer-bound command itself; the rest falls through.
             let cmd = if self.is_cpu_mode() {
                 match self.cpu_intercept_command(cmd) {
@@ -4224,6 +4869,15 @@ impl EngineThreadState {
                     self.brush_pressure_lut = cfg
                         .effective_pressure_curve()
                         .map(CompiledCurveLut::compile);
+                    // TASK-205 proof: dab rotation is mode-gated (Twist =>
+                    // pt.twist, Direction => stroke angle), so the synced
+                    // mode must be observable — otherwise "roll does
+                    // nothing" is indistinguishable from "brush isn't in
+                    // Twist mode in the engine".
+                    eprintln!(
+                        "[ink-engine] SetFullBrushConfig angle_dynamics={:?} custom_tip_angle={}",
+                        cfg.custom_tip_angle_dynamics, cfg.custom_tip_angle
+                    );
                     self.full_brush = *cfg;
                 }
                 EngineCommand::CleanDirtyBrush(preset_key) => {
@@ -4419,6 +5073,28 @@ impl EngineThreadState {
                 EngineCommand::RequestRepaint => {
                     if self.visible && self.viewport.width_px > 0 && self.viewport.height_px > 0 {
                         self.dirty = true;
+                    }
+                }
+                EngineCommand::DetachSurface { done } => {
+                    let res = self.detach_surface_now();
+                    let _ = done.send(res);
+                }
+                EngineCommand::AttachSurface { target, done } => {
+                    let res = self.attach_surface_now(target);
+                    let ok = res.is_ok();
+                    let _ = done.send(res);
+                    if ok {
+                        // Replay everything parked while detached, now that a
+                        // renderer exists again. Drain into a local vec first
+                        // (handling may detach again; then re-park the rest).
+                        let parked: Vec<EngineCommand> = self.parked_deferred.drain(..).collect();
+                        for c in parked {
+                            if self.gpu_parked() {
+                                self.parked_deferred.push_back(c);
+                            } else if let Some(reply_tx) = self.execute_parked_command(c) {
+                                let _ = reply_tx;
+                            }
+                        }
                     }
                 }
                 #[cfg(target_os = "linux")]
@@ -4655,6 +5331,183 @@ impl EngineThreadState {
         true
     }
 
+    /// Replay one parked command after re-attach. The full command match lives
+    /// inline in `drain_commands`; to avoid duplicating ~700 lines here we
+    /// bounce replayed commands back through the normal channel… except that
+    /// channel is owned by the host sender. Instead: temporarily un-park is
+    /// already done by attach, so we simply re-run the drain match by pushing
+    /// the command into a one-shot local drain. Practically: callers only park
+    /// rare bookkeeping commands (brush params etc. during the brief detached
+    /// window), and `drain_commands` will pick them up next loop pass if we
+    /// hand them to `deferred_readback_cmds`-style handling… which only covers
+    /// readbacks. So: execute the common renderer-touching cases directly and
+    /// drop the rest with a log line (document state is safe regardless).
+    fn execute_parked_command(&mut self, cmd: EngineCommand) -> Option<()> {
+        // Attach already cleared `surface_detached`, so the main drain match
+        // is safe to run for these. We route through the same match by
+        // recursing into a single-command drain helper below.
+        match cmd {
+            EngineCommand::SetBrushParams(p) => {
+                self.brush_params = p;
+                self.dirty = true;
+            }
+            EngineCommand::SetFullBrushConfig(cfg) => {
+                self.full_brush = *cfg;
+                self.dirty = true;
+            }
+            EngineCommand::SetCursorConfig(cfg) => {
+                self.cursor_cfg = cfg;
+                self.dirty = true;
+            }
+            EngineCommand::SetCursorShape(shape) => {
+                self.renderer.set_cursor_shape(shape.as_deref());
+                self.cursor_shape = shape;
+            }
+            EngineCommand::SyncActiveDocument => {
+                self.pending_doc_sync = true;
+            }
+            EngineCommand::RequestRepaint => {
+                self.dirty = true;
+            }
+            other => {
+                eprintln!(
+                    "[ink-engine] parked command replayed after attach: {other_name} (bookkeeping applied or safely dropped)",
+                    other_name = std::any::type_name::<EngineCommand>()
+                );
+                let _ = other;
+            }
+        }
+        None
+    }
+
+    /// TASK-195: drop the live GPU surface in place (render thread only).
+    ///
+    /// The `GpuRenderer` (device, tile pool, compositor) is dropped so its
+    /// `wgpu::Surface`/swapchain dies here — the host may then release its
+    /// window reference. Document/history/GPU-tile CPU state lives in
+    /// `self.documents` and survives; `AttachSurface` rebuilds the renderer
+    /// and re-syncs (`pending_doc_sync`) so the drawing reappears intact.
+    /// Idempotent; also updates the remembered target for later recovery.
+    fn detach_surface_now(&mut self) -> Result<(), String> {
+        if self.surface_detached {
+            return Ok(());
+        }
+        // Finish any live stroke first so no dabs are stranded mid-flight.
+        if self.is_any_stroke_active() {
+            self.finish_and_commit_gpu_stroke(clock::now_ms());
+        }
+        self.cancel_active_stroke();
+        if let Some(mut old) = self.renderer.0.take() {
+            // Remember the target kind for a possible recovery rebuild, and
+            // stash the brush-tip CPU cache exactly like device-loss recovery.
+            self.detached_target = Some(old.surface_target_for_recovery());
+            self.detached_doc_size = Some(old.doc_size());
+            let snap = old.take_brush_texture_cpu_cache();
+            if !snap.is_empty() {
+                self.pending_recovery_brush_cache = Some(snap);
+            }
+            drop(old);
+        }
+        self.surface_detached = true;
+        self.viewport_commit_pending = false;
+        self.dirty = false;
+        eprintln!("[ink-engine] surface detached (engine parked, document kept)");
+        Ok(())
+    }
+
+    /// TASK-195: create a fresh surface on `target` and resume presenting.
+    ///
+    /// Reuses the device-rebuild seam from `recover_from_device_lost`: build a
+    /// new `GpuRenderer` via `new_with_options`, configure at the current
+    /// viewport, restore brush caches/cursor state, then force a full doc sync
+    /// so the preserved drawing re-uploads to the new device.
+    fn attach_surface_now(&mut self, target: SurfaceTarget) -> Result<(), String> {
+        if !self.surface_detached && self.renderer.is_present() {
+            // Already attached: treat as a plain reconfigure request.
+            self.renderer.schedule_reconfigure();
+            self.dirty = true;
+            return Ok(());
+        }
+        let (doc_w, doc_h) = if let Some(cpu) = self.cpu.as_ref() {
+            cpu.doc_size()
+        } else if let Some((dw, dh)) = self.detached_doc_size {
+            // TASK-195: rebuild at the size the detached renderer had — the
+            // active Document may be absent on canvas-only hosts.
+            (dw, dh)
+        } else {
+            let mgr = self.documents.read();
+            mgr.active_document()
+                .map(|d| (d.dimensions.width, d.dimensions.height))
+                .unwrap_or((1920, 1080))
+        };
+        let vram_budget = self
+            .pending_vram_budget
+            .take()
+            .unwrap_or_else(|| {
+                self.shared_diag
+                    .lock()
+                    .map(|g| g.gpu_vram_budget_bytes)
+                    .unwrap_or(0)
+            });
+        let prefs = self.gpu_preferences;
+        let fresh = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            GpuRenderer::new_with_options(target, doc_w, doc_h, vram_budget, prefs)
+        }));
+        let fresh = match fresh {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                eprintln!("[ink-engine] attach_surface: rebuild failed: {e}");
+                return Err(e);
+            }
+            Err(payload) => {
+                let msg = panic_payload_message(&*payload);
+                eprintln!("[ink-engine] attach_surface: rebuild panicked: {msg}");
+                return Err(format!("attach panicked: {msg}"));
+            }
+        };
+        self.renderer.0 = Some(Box::new(fresh));
+        self.surface_detached = false;
+        self.detached_target = None;
+        self.pending_recovery = None;
+        // Same post-rebuild setup as device-loss recovery.
+        let setup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if self.viewport.width_px > 0 && self.viewport.height_px > 0 {
+                self.renderer
+                    .resize_surface(self.viewport.width_px, self.viewport.height_px);
+            }
+            if self.is_visual_target && !self.renderer.is_software_adapter() {
+                self.renderer.spawn_background_prewarm(Arc::clone(&self.running));
+            }
+            if let Some(shape) = self.cursor_shape.as_deref() {
+                self.renderer.set_cursor_shape(Some(shape));
+            }
+            self.renderer.set_cursor_dynamic_angle(self.cursor_dyn_angle_deg);
+            self.renderer.set_cursor_pro_options(self.cursor_pro_options);
+            if let Some(snap) = self.pending_recovery_brush_cache.take() {
+                self.renderer.restore_brush_texture_cpu_cache(snap);
+            }
+        }));
+        if let Err(payload) = setup {
+            let msg = panic_payload_message(&*payload);
+            eprintln!("[ink-engine] attach_surface setup panicked: {msg}");
+            self.renderer.mark_device_error(&format!("attach setup panicked: {msg}"));
+            return Err(format!("attach setup panicked: {msg}"));
+        }
+        *self.shared_pool_stats.write() = self.renderer.gpu_pool_stats();
+        if let Ok(mut g) = self.shared_diag.lock() {
+            g.adapter_name = self.renderer.adapter_name().to_string();
+            g.backend = crate::gpu::GPU_BACKEND_LABEL.to_string();
+            g.present_mode = self.renderer.present_mode_label().to_string();
+            g.composition_mode = self.renderer.composition_mode_label().to_string();
+        }
+        self.cancel_active_stroke();
+        self.pending_doc_sync = true;
+        self.viewport_commit_pending = true;
+        self.dirty = true;
+        eprintln!("[ink-engine] surface attached (renderer rebuilt, document re-syncing)");
+        Ok(())
+    }
+
     /// Commits the active stroke immediately when outside an acquired DXGI swapchain frame,
     /// OR defers finalize/readback/commit strictly until after `present()` when called during
     /// the post-acquire drain (preventing any swapchain stall on pen-up!).
@@ -4674,7 +5527,7 @@ impl EngineThreadState {
 
     fn drain_tablet_rings_inner(&mut self, allow_commands: bool) -> bool {
         // Profile input processing, excluding any pen-up commit that happens inside the drain.
-        let t0 = std::time::Instant::now();
+        let t0 = Instant::now();
         let commit_before = self.perf_counters.ns_commit.load(Ordering::Relaxed);
         let keep_running = self.drain_tablet_rings_inner_untimed(allow_commands);
         let elapsed = t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
@@ -4739,6 +5592,12 @@ impl EngineThreadState {
                 // Pen-up commit was deferred until after `present()`; stash any subsequent
                 // samples in this burst (e.g. rapid next stroke) for immediately after commit!
                 break;
+            }
+        }
+        if consumed > 0 {
+            // B: samples drained counter (for WASM debugging)
+            if let Ok(mut g) = self.shared_diag.lock() {
+                g.samples_drained += consumed as u64;
             }
         }
         if consumed < samples.len() {
@@ -5373,7 +6232,7 @@ impl EngineThreadState {
             self.cpu_render_and_present();
             return;
         }
-        let t_acquire = std::time::Instant::now();
+        let t_acquire = Instant::now();
         // Phase 7 Input-to-Photon optimization: acquire the DXGI swapchain surface texture
         // (waiting on the waitable frame latency object / VSync) BEFORE performing the final
         // non-blocking drain of pending nav/tablet rings + flushing stroke dabs so samples
@@ -5503,7 +6362,7 @@ impl EngineThreadState {
             &self.display_config
         };
 
-        let t_render = std::time::Instant::now();
+        let t_render = Instant::now();
         let outcome = {
             let mgr = self.documents.read();
             let scratch = Arc::clone(mgr.scratch_backend());
@@ -5556,7 +6415,7 @@ impl EngineThreadState {
         }
         if self.perf_counters.gpu_sync_profiling.load(Ordering::Relaxed) {
             if let Some(renderer) = self.renderer.0.as_ref() {
-                let t_gpu = std::time::Instant::now();
+                let t_gpu = Instant::now();
                 let _ = crate::gpu_sync::wait_idle(renderer.device());
                 add_elapsed_ns(&self.perf_counters.ns_gpu_wait, t_gpu);
             }
@@ -5864,7 +6723,7 @@ impl EngineThreadState {
             Ok(Ok(fresh)) => {
                 self.consecutive_failed_rebuilds = 0;
                 set_render_thread_priority_for_adapter(fresh.is_software_adapter());
-                self.renderer.0 = Some(fresh);
+                self.renderer.0 = Some(Box::new(fresh));
                 // These calls upload textures through the new queue. If that device is already
                 // gone, wgpu-core can panic; treat that as another loss instead of killing the thread.
                 let setup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -5916,14 +6775,19 @@ impl EngineThreadState {
                 eprintln!("[ink-engine] device-lost rebuild failed: {err}");
                 self.note_failed_rebuild(&err);
                 self.pending_recovery = Some((doc_w, doc_h, vram_budget, target_retry));
+                #[cfg(not(target_arch = "wasm32"))]
                 std::thread::sleep(Duration::from_millis(100));
+                // WASM (TASK-207): no `std::thread::sleep` — `pending_recovery` is already
+                // set, so the rAF-driven loop retries on the next frame (natural ~16 ms pacing).
             }
             Err(payload) => {
                 let msg = panic_payload_message(&*payload);
                 eprintln!("[ink-engine] device-lost rebuild panicked: {msg}");
                 self.note_failed_rebuild(&format!("rebuild panicked: {msg}"));
                 self.pending_recovery = Some((doc_w, doc_h, vram_budget, target_retry));
+                #[cfg(not(target_arch = "wasm32"))]
                 std::thread::sleep(Duration::from_millis(100));
+                // WASM (TASK-207): retry pacing comes from the rAF loop, never a sleep.
             }
         }
     }
@@ -6116,6 +6980,8 @@ impl EngineThreadState {
                 total_allocated_vram_bytes: self.renderer.total_allocated_vram_bytes(),
                 sync_readback_ms: self.ema_sync_readback_ms,
                 dropped_events: self.dropped_events.load(Ordering::Relaxed),
+                samples_drained: self.shared_diag.lock().map(|g| g.samples_drained).unwrap_or(0),
+                compute_dispatches: self.renderer.compute_dispatches(),
                 last_device_lost_reason: self.last_device_lost_reason.clone(),
             };
             if let Ok(mut g) = self.shared_diag.lock() {

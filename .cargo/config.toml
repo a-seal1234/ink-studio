@@ -1,0 +1,6 @@
+# TASK-207 (wasm stack): wasm32-unknown-unknown's default 1 MB stack overflows at
+# opt-level=3 because `spawn_wasm` inlines the huge `EngineCore::new` / `GpuRenderer::new_wasm`
+# bodies (EngineCore ~126 KB, GpuRenderer ~38 KB return values). Native engines run on 8 MB
+# stacks; match that here so deep init/recovery call chains have the same headroom.
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=-zstack-size=8388608"]

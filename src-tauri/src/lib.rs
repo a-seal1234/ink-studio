@@ -1302,6 +1302,17 @@ fn native_engine_retry_gpu() -> Result<(), String> {
     gpu_guard::clear_for_retry()
 }
 
+/// TASK-198: React Settings `Stylus-only drawing` switch → Android host flag
+/// (default true on Android). No-op on desktop (finger drawing is a
+/// WebView/React concern there, and the setting only renders on Android).
+#[tauri::command]
+fn native_engine_set_stylus_only(enabled: bool) {
+    #[cfg(target_os = "android")]
+    native_engine::set_stylus_only(enabled);
+    #[cfg(not(target_os = "android"))]
+    let _ = enabled;
+}
+
 #[tauri::command]
 fn native_engine_is_stroke_active() -> bool {
     native_engine::is_stroke_active()
@@ -2873,8 +2884,11 @@ fn reveal_main_and_close_splash(app: &tauri::AppHandle) {
         // main window never appears under (or flashes over) it.
         #[cfg(target_os = "linux")]
         close_splash_window(app);
+        // TASK-196: Android windows have no minimize/maximize API.
+        #[cfg(not(target_os = "android"))]
         let _ = main_window.unminimize();
         let _ = main_window.show();
+        #[cfg(not(target_os = "android"))]
         if !already_revealed && !main_window.is_maximized().unwrap_or(false) {
             let _ = main_window.maximize();
         }
@@ -2925,7 +2939,7 @@ async fn finish_splash_handoff(app: tauri::AppHandle, with_fade: bool) {
         // Show & maximize the main window underneath the `alwaysOnTop` splash first so
         // WebView2 unthrottles and DX12 presents its first maximized frame during the fade!
         // (Not on Linux: there the splash fades alone and closes before `main` is shown.)
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         if let Some(main_window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
             let _ = main_window.unminimize();
             let _ = main_window.show();
@@ -3265,10 +3279,41 @@ pub fn run() {
                             emit_splash_progress(app.handle(), 55, Some("Loading studio..."), false);
                         }
                     }
-                    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
                     {
                         native_engine::mark_init_finished();
                         emit_splash_progress(app.handle(), 55, Some("Loading studio..."), false);
+                    }
+                } else {
+                    native_engine::mark_init_finished();
+                }
+            }
+
+            // TASK-197: the block above is #[cfg(desktop)] (splash/updater),
+            // which never runs on mobile. Android records its init params
+            // here instead; android_host spawns on the stashed surface.
+            #[cfg(target_os = "android")]
+            {
+                if let Some(main_window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+                    let on_engine_done_app = app.handle().clone();
+                    if let Err(err) = native_engine::init_for_main_window(
+                        app.handle().clone(),
+                        &main_window,
+                        startup_gpu_prefs,
+                        startup_vram_budget_bytes,
+                        move |engine_ok| {
+                            if engine_ok {
+                                native_engine::notify_window_shown();
+                                let _ = on_engine_done_app.emit_to(
+                                    MAIN_WINDOW_LABEL,
+                                    native_engine::EVENT_VIEWPORT_INVALIDATED,
+                                    (),
+                                );
+                            }
+                        },
+                    ) {
+                        eprintln!("[native_engine] initialization failed (falling back): {err}");
+                        native_engine::mark_init_finished();
                     }
                 } else {
                     native_engine::mark_init_finished();
@@ -3349,6 +3394,7 @@ pub fn run() {
             native_engine_is_active,
             native_engine_get_status,
             native_engine_retry_gpu,
+            native_engine_set_stylus_only,
             native_engine_is_stroke_active,
             native_engine_set_viewport,
             native_engine_set_occluded_rects,

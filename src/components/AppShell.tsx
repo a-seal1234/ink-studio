@@ -39,7 +39,14 @@ import {
 import { HalftoneDotShape } from '../utils/screentoneEngine';
 import { applyInterfaceScale, DEFAULT_INTERFACE_SCALE, getEffectivePhysicalDpr } from '../utils/interfaceScale';
 import { LinuxWindowIntegration } from './LinuxWindowIntegration';
-import { isNativeCanvasActive, setNativeViewport } from '../utils/nativeEngineBridge';
+import {
+  isNativeCanvasActive,
+  setNativeStylusOnly,
+  setNativeViewport,
+  subscribeNativeStylusGesture,
+  subscribeNativeStylusRotation,
+} from '../utils/nativeEngineBridge';
+import { stepBrushSizePreset } from '../utils/brushPresetManager';
 import { useTouchPaletteController } from '../hooks/useTouchPaletteController';
 import {
   documentStoreActions,
@@ -741,6 +748,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
 
     const isFocusModeActive = palettesHidden && hasOpenDocument && appView === 'workspace';
     const hideHeaderNow = isFocusModeActive && hideHeaderInFocus;
+    const stylusOnlyDrawing = useUiStore((s) => s.appSettings.stylusOnlyDrawing);
 
     useEffect(() => {
       void applyInterfaceScale(interfaceScale);
@@ -768,6 +776,63 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         });
       }
     }, [hasOpenDocument, appView]);
+
+    // TASK-198: keep the Android host's stylus-only flag in sync with the
+    // Settings switch (applied at startup and on every change).
+    useEffect(() => {
+      if (isNativeCanvasActive()) {
+        void setNativeStylusOnly(Boolean(stylusOnlyDrawing));
+      }
+    }, [stylusOnlyDrawing]);
+
+    // TASK-200: Xiaomi Focus Pen Pro vendor gestures, forwarded from the
+    // Android PenEngineClient as Tauri events. Defaults mirror the shipped
+    // Krita mapping: squeeze -> eyedropper (pipette), double-press ->
+    // temp-eraser toggle, slide up/down -> brush size step. Repeat events
+    // from a held squeeze are ignored; only DOWN (action 0) acts.
+    useEffect(() => {
+      return subscribeNativeStylusGesture((ev) => {
+        if (ev.action !== 0 || ev.repeatCount !== 0) return;
+        switch (ev.keyCode) {
+          case 194: // squeeze -> eyedropper
+            toolStoreActions.selectTool('pipette');
+            break;
+          case 195: // double-press -> toggle eraser
+            {
+              const cur = useToolStore.getState().tool;
+              toolStoreActions.selectTool(cur === 'eraser' ? 'brush' : 'eraser');
+            }
+            break;
+          case 196: // slide up -> brush size +
+            {
+              const bs = useToolStore.getState().brushSettings;
+              const next = stepBrushSizePreset(bs.size ?? 24, 1);
+              toolStoreActions.updateBrushSettings({ size: next });
+            }
+            break;
+          case 197: // slide down -> brush size -
+            {
+              const bs = useToolStore.getState().brushSettings;
+              const next = stepBrushSizePreset(bs.size ?? 24, -1);
+              toolStoreActions.updateBrushSettings({ size: next });
+            }
+            break;
+          default:
+            break;
+        }
+      });
+    }, []);
+
+    // TASK-200: barrel rotation degrees. Kept in a ref-ready subscription
+    // (latest value wins); the brush angle follows via the existing cursor
+    // angle pipeline consumer where wired, otherwise this is the telemetry
+    // seam for the rotation-sensitive brush work.
+    const penRotationRef = React.useRef<number | null>(null);
+    useEffect(() => {
+      return subscribeNativeStylusRotation((ev) => {
+        penRotationRef.current = ev.degrees;
+      });
+    }, []);
 
     const handleToggleFocusMode = useCallback(() => {
       workspaceStoreActions.togglePalettesHidden();

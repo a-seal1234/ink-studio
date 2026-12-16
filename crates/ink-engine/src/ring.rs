@@ -21,7 +21,9 @@ pub const NAV_RING_CAPACITY: usize = 4096;
 #[derive(Debug, Default)]
 pub struct WakeSignal {
     pending: AtomicBool,
+    #[cfg(not(target_arch = "wasm32"))]
     mutex: Mutex<()>,
+    #[cfg(not(target_arch = "wasm32"))]
     cvar: Condvar,
 }
 
@@ -34,10 +36,13 @@ impl WakeSignal {
     #[inline]
     pub fn wake(&self) {
         if !self.pending.swap(true, Ordering::AcqRel) {
-            // Brief lock ensures the waiting thread cannot miss the notification between
-            // checking `pending` and entering `cvar.wait`.
-            let _guard = self.mutex.lock();
-            self.cvar.notify_one();
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                // Brief lock ensures the waiting thread cannot miss the notification between
+                // checking `pending` and entering `cvar.wait`.
+                let _guard = self.mutex.lock();
+                self.cvar.notify_one();
+            }
         }
     }
 
@@ -46,17 +51,26 @@ impl WakeSignal {
         if self.pending.swap(false, Ordering::AcqRel) {
             return true;
         }
-        let Ok(guard) = self.mutex.lock() else {
+        #[cfg(target_arch = "wasm32")]
+        {
+            // WASM: no threads — just return false (the rAF loop drives the engine).
+            let _ = timeout;
             return false;
-        };
-        if self.pending.swap(false, Ordering::AcqRel) {
-            return true;
         }
-        let (_guard, _) = match self.cvar.wait_timeout(guard, timeout) {
-            Ok(res) => res,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        self.pending.swap(false, Ordering::AcqRel)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Ok(guard) = self.mutex.lock() else {
+                return false;
+            };
+            if self.pending.swap(false, Ordering::AcqRel) {
+                return true;
+            }
+            let (_guard, _) = match self.cvar.wait_timeout(guard, timeout) {
+                Ok(res) => res,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            self.pending.swap(false, Ordering::AcqRel)
+        }
     }
 }
 
