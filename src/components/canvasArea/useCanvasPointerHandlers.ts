@@ -395,7 +395,10 @@ export function useCanvasPointerHandlers({
           restoreTouchSwappedTool(true);
         }
       })
-      .catch(() => {
+      .catch((err) => {
+        // Surface engine-side failures (wasm panic / rejected bridge push) —
+        // see the pen-bridge catch for why this must not stay silent.
+        console.error('[touch-bridge] native touch sample push failed:', err);
         touchBridgeInFlightRef.current = false;
         touchBridgeQueueRef.current = [];
         if (deferredRestoreTouchToolRef.current) {
@@ -725,7 +728,11 @@ export function useCanvasPointerHandlers({
           penBridgeQueueRef.current = [];
         }
       })
-      .catch(() => {
+      .catch((err) => {
+        // Surface engine-side failures (wasm panic / rejected bridge push).
+        // Silently dropping them used to leave the canvas frozen with zero
+        // diagnostics — the dev error overlay renders these via console.error.
+        console.error('[pen-bridge] native pen sample push failed:', err);
         penBridgeInFlightRef.current = false;
         penBridgeQueueRef.current = [];
       });

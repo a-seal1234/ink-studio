@@ -137,14 +137,31 @@ pub fn parse_f32_samples(buf: &[f32], backend: u8) -> Result<Vec<NativeInputSamp
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let s = &buf[i * F32_SAMPLE_FLOATS..(i + 1) * F32_SAMPLE_FLOATS];
+        // Defensive sanitization (TASK-208 stylus follow-up): a NaN/Inf from a
+        // flaky driver/WebView would propagate into spacing/radius math downstream,
+        // and on wasm32 a panic there stalls the whole app mid-gesture. Drop
+        // samples with non-finite coordinates; clamp the rest into safe ranges.
+        let px = s[0];
+        let py = s[1];
+        if !px.is_finite() || !py.is_finite() {
+            continue;
+        }
+        let finite = |v: f32, fallback: f32, min: f32, max: f32| -> f32 {
+            if v.is_finite() {
+                v.clamp(min, max)
+            } else {
+                fallback
+            }
+        };
+        let ts = s[6];
         out.push(NativeInputSample {
-            phys_x: s[0],
-            phys_y: s[1],
-            pressure: s[2],
-            tilt_x: s[3],
-            tilt_y: s[4],
-            twist: s[5],
-            timestamp_ms: s[6] as f64,
+            phys_x: px,
+            phys_y: py,
+            pressure: finite(s[2], 0.5, 0.0, 1.0),
+            tilt_x: finite(s[3], 0.0, -90.0, 90.0),
+            tilt_y: finite(s[4], 0.0, -90.0, 90.0),
+            twist: finite(s[5], 0.0, 0.0, 360.0),
+            timestamp_ms: if ts.is_finite() { ts as f64 } else { 0.0 },
             buttons: s[8] as u16,
             phase: s[7] as u8,
             backend,

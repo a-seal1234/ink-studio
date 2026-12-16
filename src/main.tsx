@@ -1,6 +1,7 @@
 import React, { Component, ErrorInfo, ReactNode } from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import "./utils/webErrorCapture";
 import { markIntentionalReload } from "./utils/reloadGuard";
 import { notifySplashAppReady, reportSplashProgress } from "./utils/splashBridge";
 import { ensureLanguageLoaded, getResolvedLanguage, t } from "./i18n";

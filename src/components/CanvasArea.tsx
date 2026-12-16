@@ -12,6 +12,7 @@ import { useCompositorViewport } from './canvasArea/useCompositorViewport';
 import { useCanvasPointerHandlers } from './canvasArea/useCanvasPointerHandlers';
 import { useWasmCanvasMount } from './canvasArea/useWasmCanvasMount';
 import { WebEngineStatusBanner } from './canvasArea/WebEngineStatusBanner';
+import { WebEngineErrorOverlay } from './canvasArea/WebEngineErrorOverlay';
 import { CanvasArtboardOverlays } from './canvasArea/CanvasArtboardOverlays';
 import { CanvasViewportHud } from './canvasArea/CanvasViewportHud';
 import { NativeEngineRecoveryBanner } from './canvasArea/NativeEngineRecoveryBanner';
@@ -292,6 +293,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
         className="flex-1 bg-ui-canvas-matte overflow-hidden relative select-none"
       >
         <WebEngineStatusBanner />
+        <WebEngineErrorOverlay />
       </main>
     );
   }
@@ -324,6 +326,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
       }}
     >
       <WebEngineStatusBanner />
+      <WebEngineErrorOverlay />
       {/* Sleek Floating Pill Slider near Canvas Edge for Brush Size & Opacity */}
       {showFloatingPill && (
         <FloatingBrushPill

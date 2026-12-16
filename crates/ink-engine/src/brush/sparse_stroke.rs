@@ -891,6 +891,16 @@ impl GpuBrushEngine {
         let dab_compute_pipeline = Arc::new(OnceLock::new());
         let post_pipeline = Arc::new(OnceLock::new());
         let wet_pipelines = Arc::new(OnceLock::new());
+        #[cfg(target_arch = "wasm32")]
+        {
+            // wasm32 is single-threaded and skips the background prewarm thread
+            // entirely (see gpu.rs), so every pipeline compiles lazily on the main
+            // thread. The wet-edge WGSL is the largest shader set; compiling it
+            // inside the first watercolor/wet gesture stalls the main thread for
+            // seconds on slow mobile drivers (Adreno) — perceived as a freeze at
+            // pointerdown. Pay the one-time cost at engine construction instead.
+            let _ = wet_pipelines.get_or_init(|| Self::compile_wet_pipelines(device, &wet_bgl));
+        }
         let commit_pipeline = Arc::new(OnceLock::new());
 
         let dab_compute_uniform_cap = 16usize;
