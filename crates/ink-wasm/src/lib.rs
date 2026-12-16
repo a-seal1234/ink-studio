@@ -1,0 +1,142 @@
+//! TASK-208 — WASM app bindings for the Ink Studio React UI.
+//!
+//! JS surface (all names stable for the phase-B TS transport):
+//!   - `init_app(canvas, configJson)`  → Promise<{docId, doc}>  (spawns EngineHandle::spawn_wasm)
+//!   - `tick()`                        → bool (step + drain engine events into native-engine://*)
+//!   - `dispatch_command(cmd, argsJson)` → result JSON (throws on error)
+//!   - `push_pen_samples(samplesJson)` / `push_touch_samples(samplesJson)` → bool
+//!
+//! Events arrive as `CustomEvent`s on `window` named `native-engine://*` with
+//! camelCase JSON details — identical shapes to the Tauri IPC path.
+
+mod app;
+mod commands;
+mod events;
+
+use app::{set_app, with_app, WasmApp};
+use ink_engine::types::WasmCanvas;
+use ink_engine::{EngineConfig, EngineHandle};
+use serde_json::{json, Value};
+use wasm_bindgen::prelude::*;
+
+/// Convert a serde_json value to a JsValue object via JSON round-trip.
+/// (`serde_wasm_bindgen::to_value` on `serde_json::Value` yields an empty object here.)
+fn value_to_js(v: &Value) -> Result<JsValue, JsValue> {
+    let s = serde_json::to_string(v).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    js_sys::JSON::parse(&s).map_err(|e| JsValue::from_str(&format!("{e:?}")))
+}
+
+/// Spawn the engine on `canvas` and initialize the app slot.
+/// `configJson`: `{ docWidth?: number, docHeight?: number }` (defaults 800×600).
+#[wasm_bindgen]
+pub async fn init_app(
+    canvas: web_sys::HtmlCanvasElement,
+    config_json: JsValue,
+) -> Result<JsValue, JsValue> {
+    console_error_panic_hook::set_once();
+
+    let cfg: Value = serde_wasm_bindgen::from_value(config_json)
+        .map_err(|e| JsValue::from_str(&format!("init_app config: {e}")))?;
+    let doc_width = cfg.get("docWidth").and_then(Value::as_u64).unwrap_or(800) as u32;
+    let doc_height = cfg.get("docHeight").and_then(Value::as_u64).unwrap_or(600) as u32;
+
+    let config = EngineConfig {
+        doc_width,
+        doc_height,
+        ..Default::default()
+    };
+    let wasm_canvas = WasmCanvas(canvas);
+
+    let (handle, producers) = EngineHandle::spawn_wasm(wasm_canvas, config)
+        .await
+        .map_err(|e| JsValue::from_str(&e))?;
+
+    // spawn_wasm creates the blank document up front; keep its id as the active doc.
+    let doc_id = handle
+        .documents()
+        .read()
+        .active_document_id()
+        .unwrap_or("wasm-doc")
+        .to_string();
+
+    let initial_doc = {
+        let docs = handle.documents();
+        let mgr = docs.read();
+        mgr.active_document()
+            .and_then(|d| serde_json::to_value(d.snapshot_meta()).ok())
+    };
+
+    set_app(WasmApp {
+        handle,
+        producers,
+        doc_id: doc_id.clone(),
+        frames: 0,
+    });
+
+    // Gate for the TS transport (mirrors Tauri's `native-engine://ready`).
+    events::emit_ready(&doc_id);
+
+    value_to_js(&json!({ "docId": doc_id, "doc": initial_doc }))
+}
+
+/// Drive one frame: engine step + event drain. Call from `requestAnimationFrame`.
+#[wasm_bindgen]
+pub fn tick() -> bool {
+    with_app(|app| {
+        let stepped = app.handle.step();
+        let drained = events::drain(app);
+        app.frames += 1;
+        stepped || drained > 0
+    })
+    .unwrap_or(false)
+}
+
+/// Dispatch one `native_engine_*` command with camelCase JSON args.
+#[wasm_bindgen]
+pub fn dispatch_command(cmd: &str, args_json: JsValue) -> Result<JsValue, JsValue> {
+    let args: Value =
+        serde_wasm_bindgen::from_value(args_json).unwrap_or_else(|_| json!({}));
+    match with_app(|app| commands::dispatch(app, cmd, args)) {
+        None => Err(JsValue::from_str("ink-wasm: engine not initialized")),
+        Some(Ok(v)) => value_to_js(&v),
+        Some(Err(e)) => Err(JsValue::from_str(&e)),
+    }
+}
+
+/// Push WebView pen/mouse samples (camelCase, bridge `NativeWebviewPenSample` shape).
+#[wasm_bindgen]
+pub fn push_pen_samples(samples_json: JsValue) -> Result<bool, JsValue> {
+    let samples: Value = serde_wasm_bindgen::from_value(samples_json)
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    with_app(|app| {
+        let parsed = commands::parse_pen_samples(&samples)?;
+        let mut pushed = 0usize;
+        for sample in parsed {
+            if app.producers.wintab.push(sample) {
+                pushed += 1;
+            }
+        }
+        Ok::<bool, String>(pushed > 0)
+    })
+    .unwrap_or(Ok(false))
+    .map_err(|e| JsValue::from_str(&e))
+}
+
+/// Push WebView finger-touch samples (camelCase, bridge `NativeWebviewTouchSample` shape).
+#[wasm_bindgen]
+pub fn push_touch_samples(samples_json: JsValue) -> Result<bool, JsValue> {
+    let samples: Value = serde_wasm_bindgen::from_value(samples_json)
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+    with_app(|app| {
+        let parsed = commands::parse_touch_samples(&samples)?;
+        let mut pushed = 0usize;
+        for sample in parsed {
+            if app.producers.winink.push(sample) {
+                pushed += 1;
+            }
+        }
+        Ok::<bool, String>(pushed > 0)
+    })
+    .unwrap_or(Ok(false))
+    .map_err(|e| JsValue::from_str(&e))
+}

@@ -38,6 +38,7 @@ dist-ssr
 
 # wasm-pack build output + E2E screenshots (TASK-207 spike; regenerable via `wasm-pack build`)
 crates/ink-wasm-spike/pkg/
+crates/ink-wasm/pkg/
 
 # Tauri generated Android build artifacts (regenerable via `tauri android build`)
 /src-tauri/gen/

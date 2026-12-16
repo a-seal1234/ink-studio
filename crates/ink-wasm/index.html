@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>ink-wasm — TASK-208 phase A proof</title>
+<style>
+  body { margin: 0; background: #1e1e1e; color: #ddd; font: 13px/1.4 system-ui, sans-serif; }
+  #wrap { display: flex; gap: 12px; padding: 12px; }
+  canvas { border: 2px solid #444; border-radius: 6px; touch-action: none; cursor: crosshair; background: #242424; }
+  #side { width: 320px; display: flex; flex-direction: column; gap: 8px; }
+  button { padding: 6px 10px; background: #333; color: #ddd; border: 1px solid #555; border-radius: 4px; cursor: pointer; }
+  button:hover { background: #444; }
+  #log { flex: 1; min-height: 300px; overflow-y: auto; background: #141414; border: 1px solid #333; border-radius: 4px; padding: 6px; font-family: ui-monospace, monospace; font-size: 11px; white-space: pre-wrap; word-break: break-all; }
+  #status { padding: 4px 8px; background: #2a2a2a; border-radius: 4px; }
+  .evt { color: #7ec699; } .err { color: #e06c75; } .cmd { color: #61afef; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="canvas" width="800" height="600"></canvas>
+  <div id="side">
+    <div id="status">booting…</div>
+    <div>
+      <button id="btn-undo">Undo</button>
+      <button id="btn-redo">Redo</button>
+      <button id="btn-state">Doc state</button>
+      <button id="btn-addlayer">Add layer</button>
+      <button id="btn-clear">Clear canvas</button>
+    </div>
+    <div id="log"></div>
+  </div>
+</div>
+<script type="module">
+import init, { init_app, tick, dispatch_command, push_pen_samples } from './pkg/ink_wasm.js';
+
+const logEl = document.getElementById('log');
+const statusEl = document.getElementById('status');
+function log(msg, cls = '') {
+  const line = document.createElement('div');
+  if (cls) line.className = cls;
+  line.textContent = msg;
+  logEl.appendChild(line);
+  while (logEl.childNodes.length > 200) logEl.removeChild(logEl.firstChild);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+// Event bus: record every native-engine://* event (shape parity check vs Tauri).
+const EVENT_NAMES = ['ready','camera','diagnostics','pointer-stat','history','thumbnails',
+  'stroke-committed','selection-changed','viewport-invalidated','device-recovered',
+  'brush-textures-evicted','engine-crashed'];
+const counts = {};
+for (const name of EVENT_NAMES) {
+  window.addEventListener('native-engine://' + name, (e) => {
+    counts[name] = (counts[name] || 0) + 1;
+    if (name === 'ready') {
+      statusEl.textContent = 'engine ready — doc ' + (e.detail && e.detail.docId);
+      log('ready ' + JSON.stringify(e.detail), 'evt');
+    } else if (name !== 'diagnostics' && name !== 'pointer-stat') {
+      log(name + ' ' + JSON.stringify(e.detail).slice(0, 220), 'evt');
+    }
+  });
+}
+window.addEventListener('error', (e) => log('PAGE ERROR: ' + e.message, 'err'));
+
+async function main() {
+  await init();
+  const canvas = document.getElementById('canvas');
+  const result = await init_app(canvas, { docWidth: 800, docHeight: 600 });
+  log('init_app → docId=' + result.docId, 'cmd');
+  // Center the document (present convention: doc center maps to pan).
+  dispatch_command('native_engine_set_camera', {
+    panX: canvas.width / 2, panY: canvas.height / 2, zoom: 1, rotation: 0, flipX: false, flipY: false,
+  });
+  dispatch_command('native_engine_set_viewport', {
+    xPx: 0, yPx: 0, widthPx: canvas.width, heightPx: canvas.height, dpr: 1,
+  });
+  dispatch_command('native_engine_set_visible', { visible: true });
+
+  // Pointer → pen samples (canvas-attr px, coalesced when available).
+  let drawing = false;
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    drawing = true;
+    canvas.setPointerCapture(e.pointerId);
+    send(e, 1);
+  });
+  canvas.addEventListener('pointermove', (e) => { if (drawing) { e.preventDefault(); send(e, 2); } });
+  canvas.addEventListener('pointerup', (e) => {
+    if (!drawing) return;
+    drawing = false;
+    send(e, 3);
+    log('pointerup — stroke committed pending', 'cmd');
+  });
+  function send(e, phase) {
+    const rect = canvas.getBoundingClientRect();
+    const sx = canvas.width / rect.width, sy = canvas.height / rect.height;
+    // Coalesced events only exist meaningfully for pointermove — down/up report an
+    // empty list in some engines; always fall back to the event itself so phase 1/3
+    // samples (stroke begin/commit) are never dropped.
+    let pts = e.getCoalescedEvents ? e.getCoalescedEvents() : [];
+    if (!pts || pts.length === 0) pts = [e];
+    const samples = pts.map((p, i) => ({
+      physX: (p.clientX - rect.left) * sx,
+      physY: (p.clientY - rect.top) * sy,
+      pressure: p.pressure > 0 ? p.pressure : 0.5,
+      tiltX: (p.tiltX || 0), tiltY: (p.tiltY || 0), twist: 0,
+      timestampMs: performance.now(),
+      phase: pts.length > 1 && i < pts.length - 1 ? 2 : phase,
+    }));
+    push_pen_samples(samples);
+  }
+
+  // Buttons.
+  document.getElementById('btn-undo').onclick = () => runCmd('native_engine_undo', {});
+  document.getElementById('btn-redo').onclick = () => runCmd('native_engine_redo', {});
+  document.getElementById('btn-state').onclick = () => runCmd('native_engine_get_document_state', {});
+  document.getElementById('btn-addlayer').onclick = () => runCmd('native_engine_add_layer', {
+    meta: { id: 'layer-' + Date.now() % 1000000, name: 'Test Layer ' + Date.now() % 100000, visible: true, opacity: 1, blendMode: 'normal', locked: false },
+  });
+  document.getElementById('btn-clear').onclick = () => runCmd('native_engine_clear_canvas', {});
+  function runCmd(cmd, args) {
+    try {
+      const r = dispatch_command(cmd, args);
+      log(cmd + ' → ' + JSON.stringify(r).slice(0, 300), 'cmd');
+    } catch (err) {
+      log(cmd + ' FAILED: ' + err, 'err');
+    }
+  }
+
+  // rAF loop.
+  function loop() { tick(); requestAnimationFrame(loop); }
+  requestAnimationFrame(loop);
+  log('phase A proof page ready', 'cmd');
+}
+main().catch((e) => log('FATAL: ' + e, 'err'));
+</script>
+</body>
+</html>
