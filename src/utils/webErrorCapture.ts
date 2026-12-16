@@ -12,10 +12,11 @@
  * in a real browser — production bundles and vitest install nothing.
  */
 
-export type WebErrorEntry = { time: number; source: string; message: string };
+export type WebErrorEntry = { time: number; source: string; message: string; count: number };
 
 const RING_MAX = 24;
 let ring: WebErrorEntry[] = [];
+let firstError: WebErrorEntry | null = null;
 const subscribers = new Set<(entries: WebErrorEntry[]) => void>();
 
 function push(source: string, message: unknown) {
@@ -30,7 +31,20 @@ function push(source: string, message: unknown) {
   } catch {
     text = '(unreadable error)';
   }
-  ring = [...ring, { time: Date.now(), source, message: text.slice(0, 400) }].slice(-RING_MAX);
+  const entry: WebErrorEntry = { time: Date.now(), source, message: text.slice(0, 400), count: 1 };
+  // Pin the very first error forever: post-trap spam (wasm32 panics do not
+  // unwind, so every later re-entrant call repeats the same message) must not
+  // push the root cause out of view.
+  if (!firstError) firstError = { ...entry };
+  const last = ring[ring.length - 1];
+  if (last && last.source === source && last.message === entry.message) {
+    // Collapse consecutive identical errors into a ×N counter instead of a
+    // new row — keeps the list readable on a small tablet screen.
+    const updated: WebErrorEntry = { ...last, count: last.count + 1, time: entry.time };
+    ring = [...ring.slice(0, -1), updated];
+  } else {
+    ring = [...ring, entry].slice(-RING_MAX);
+  }
   for (const cb of subscribers) {
     try {
       cb(ring);
@@ -42,6 +56,10 @@ function push(source: string, message: unknown) {
 
 export function getWebErrors(): WebErrorEntry[] {
   return ring;
+}
+
+export function getFirstError(): WebErrorEntry | null {
+  return firstError;
 }
 
 export function subscribeWebErrors(cb: (entries: WebErrorEntry[]) => void): () => void {

@@ -10,7 +10,6 @@ use std::cell::RefCell;
 
 pub struct WasmApp {
     pub handle: EngineHandle,
-    pub producers: InputProducers,
     /// Doc id created by `EngineHandle::spawn_wasm` ("wasm-doc").
     pub doc_id: String,
     pub frames: u64,
@@ -18,10 +17,31 @@ pub struct WasmApp {
 
 thread_local! {
     static APP: RefCell<Option<WasmApp>> = const { RefCell::new(None) };
+    /// Input rings live in their OWN slot (tablet cascade follow-up): pen/touch
+    /// sample pushes then never contend with `tick()`/`dispatch_command()`
+    /// borrows of the app slot, and a panic inside a push — which cannot unwind
+    /// on wasm32 and permanently poisons whichever slot held a `RefMut` — can
+    /// no longer wedge the engine handle / command path.
+    static PRODUCERS: RefCell<Option<InputProducers>> = const { RefCell::new(None) };
 }
 
 pub fn set_app(app: WasmApp) {
     APP.with(|a| *a.borrow_mut() = Some(app));
+}
+
+pub fn set_producers(producers: InputProducers) {
+    PRODUCERS.with(|p| *p.borrow_mut() = Some(producers));
+}
+
+/// Run `f` against the input producers slot.
+pub fn with_producers<T>(f: impl FnOnce(&mut InputProducers) -> T) -> Option<T> {
+    PRODUCERS.with(|p| slot_with(p, f))
+}
+
+/// Like [`with_producers`], but skips safely when the slot is borrowed — or
+/// poisoned by a prior non-unwinding panic (wasm32) — instead of panicking.
+pub fn try_with_producers<T>(f: impl FnOnce(&mut InputProducers) -> T) -> Option<T> {
+    PRODUCERS.with(|p| slot_try_with(p, f))
 }
 
 /// Run `f` against the initialized app slot; `None` when `init_app` has not run (or failed).

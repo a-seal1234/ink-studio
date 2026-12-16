@@ -17,7 +17,7 @@ mod commands;
 #[path = "events.rs"]
 mod events;
 
-use app::{set_app, try_with_app, with_app, WasmApp};
+use app::{set_app, set_producers, try_with_app, try_with_producers, WasmApp};
 use ink_engine::types::WasmCanvas;
 use ink_engine::{EngineConfig, EngineHandle};
 use serde_json::{json, Value};
@@ -72,10 +72,12 @@ pub async fn init_app(
 
     set_app(WasmApp {
         handle,
-        producers,
         doc_id: doc_id.clone(),
         frames: 0,
     });
+    // Input rings live in their own slot so pushes never contend with the
+    // app-slot borrow (tablet cascade follow-up).
+    set_producers(producers);
 
     // Gate for the TS transport (mirrors Tauri's `native-engine://ready`).
     events::emit_ready(&doc_id);
@@ -114,8 +116,10 @@ pub fn tick() -> bool {
 pub fn dispatch_command(cmd: &str, args_json: JsValue) -> Result<JsValue, JsValue> {
     let args: Value =
         serde_wasm_bindgen::from_value(args_json).unwrap_or_else(|_| json!({}));
-    match with_app(|app| commands::dispatch(app, cmd, args)) {
-        None => Err(JsValue::from_str("ink-wasm: engine not initialized")),
+    match try_with_app(|app| commands::dispatch(app, cmd, args)) {
+        None => Err(JsValue::from_str(
+            "ink-wasm: engine not initialized (or app slot busy)",
+        )),
         Some(Ok(v)) => value_to_js(&v),
         Some(Err(e)) => Err(JsValue::from_str(&e)),
     }
@@ -126,18 +130,19 @@ pub fn dispatch_command(cmd: &str, args_json: JsValue) -> Result<JsValue, JsValu
 pub fn push_pen_samples(samples_json: JsValue) -> Result<bool, JsValue> {
     let samples: Value = serde_wasm_bindgen::from_value(samples_json)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    with_app(|app| {
-        let parsed = commands::parse_pen_samples(&samples)?;
+    // Parse outside any slot borrow; push under the producers slot only.
+    let parsed = commands::parse_pen_samples(&samples).map_err(|e| JsValue::from_str(&e))?;
+    let ok = try_with_producers(|producers| {
         let mut pushed = 0usize;
         for sample in parsed {
-            if app.producers.wintab.push(sample) {
+            if producers.wintab.push(sample) {
                 pushed += 1;
             }
         }
-        Ok::<bool, String>(pushed > 0)
-    })
-    .unwrap_or(Ok(false))
-    .map_err(|e| JsValue::from_str(&e))
+        pushed > 0
+    });
+    // Slot empty / busy / poisoned → safe skip (no panic cascade on wasm32).
+    Ok(ok.unwrap_or(false))
 }
 
 /// Push WebView finger-touch samples (camelCase, bridge `NativeWebviewTouchSample` shape).
@@ -145,18 +150,17 @@ pub fn push_pen_samples(samples_json: JsValue) -> Result<bool, JsValue> {
 pub fn push_touch_samples(samples_json: JsValue) -> Result<bool, JsValue> {
     let samples: Value = serde_wasm_bindgen::from_value(samples_json)
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
-    with_app(|app| {
-        let parsed = commands::parse_touch_samples(&samples)?;
+    let parsed = commands::parse_touch_samples(&samples).map_err(|e| JsValue::from_str(&e))?;
+    let ok = try_with_producers(|producers| {
         let mut pushed = 0usize;
         for sample in parsed {
-            if app.producers.winink.push(sample) {
+            if producers.winink.push(sample) {
                 pushed += 1;
             }
         }
-        Ok::<bool, String>(pushed > 0)
-    })
-    .unwrap_or(Ok(false))
-    .map_err(|e| JsValue::from_str(&e))
+        pushed > 0
+    });
+    Ok(ok.unwrap_or(false))
 }
 
 /// Push packed pen/mouse samples as a `Float32Array` (phase-B hot path — no JSON).
@@ -166,18 +170,17 @@ pub fn push_touch_samples(samples_json: JsValue) -> Result<bool, JsValue> {
 /// timeline domain (the engine compares against its own monotonic clock).
 #[wasm_bindgen]
 pub fn push_pen_samples_f32(buf: &[f32]) -> Result<bool, JsValue> {
-    with_app(|app| {
-        let parsed = commands::parse_f32_samples(buf, 3)?; // backend 3 = WebView pointer
+    let parsed = commands::parse_f32_samples(buf, 3).map_err(|e| JsValue::from_str(&e))?; // backend 3 = WebView pointer
+    let ok = try_with_producers(|producers| {
         let mut pushed = 0usize;
         for sample in parsed {
-            if app.producers.wintab.push(sample) {
+            if producers.wintab.push(sample) {
                 pushed += 1;
             }
         }
-        Ok::<bool, String>(pushed > 0)
-    })
-    .unwrap_or(Ok(false))
-    .map_err(|e| JsValue::from_str(&e))
+        pushed > 0
+    });
+    Ok(ok.unwrap_or(false))
 }
 
 /// Bake/raster ingest hot path (TASK-208 web): raw `Uint8Array` RGBA8/mask bytes
@@ -199,7 +202,7 @@ pub fn ingest_dirty_rect(
     stroke_id: Option<String>,
     bytes: &[u8],
 ) -> Result<JsValue, JsValue> {
-    match with_app(|app| {
+    match try_with_app(|app| {
         commands::ingest_dirty_rect(
             app,
             doc_id,
@@ -217,7 +220,9 @@ pub fn ingest_dirty_rect(
             bytes,
         )
     }) {
-        None => Err(JsValue::from_str("ink-wasm: engine not initialized")),
+        None => Err(JsValue::from_str(
+            "ink-wasm: engine not initialized (or app slot busy)",
+        )),
         Some(Ok(v)) => value_to_js(&v),
         Some(Err(e)) => Err(JsValue::from_str(&e)),
     }
@@ -227,16 +232,15 @@ pub fn ingest_dirty_rect(
 /// `pressure`/`tilt*` may be zero — the parser defaults apply). backend 4 = winink.
 #[wasm_bindgen]
 pub fn push_touch_samples_f32(buf: &[f32]) -> Result<bool, JsValue> {
-    with_app(|app| {
-        let parsed = commands::parse_f32_samples(buf, 4)?;
+    let parsed = commands::parse_f32_samples(buf, 4).map_err(|e| JsValue::from_str(&e))?;
+    let ok = try_with_producers(|producers| {
         let mut pushed = 0usize;
         for sample in parsed {
-            if app.producers.winink.push(sample) {
+            if producers.winink.push(sample) {
                 pushed += 1;
             }
         }
-        Ok::<bool, String>(pushed > 0)
-    })
-    .unwrap_or(Ok(false))
-    .map_err(|e| JsValue::from_str(&e))
+        pushed > 0
+    });
+    Ok(ok.unwrap_or(false))
 }
