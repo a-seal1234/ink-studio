@@ -10,6 +10,7 @@ import {
 import { useCanvasEffects } from './canvasArea/useCanvasEffects';
 import { useCompositorViewport } from './canvasArea/useCompositorViewport';
 import { useCanvasPointerHandlers } from './canvasArea/useCanvasPointerHandlers';
+import { useWasmCanvasMount } from './canvasArea/useWasmCanvasMount';
 import { CanvasArtboardOverlays } from './canvasArea/CanvasArtboardOverlays';
 import { CanvasViewportHud } from './canvasArea/CanvasViewportHud';
 import { NativeEngineRecoveryBanner } from './canvasArea/NativeEngineRecoveryBanner';
@@ -277,6 +278,10 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
   const resizePreviewY = viewportRect
     ? resizeOriginRef.current.clientY - viewportRect.top
     : pan.y;
+
+  // TASK-208: Web-only WASM canvas mount (no-op on Tauri runtimes). Must run
+  // before the no-document early return below so the engine mounts either way.
+  useWasmCanvasMount(viewportRef);
 
   // If no document is open, display an empty canvas workspace
   if (!hasOpenDocument) {

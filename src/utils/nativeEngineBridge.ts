@@ -18,6 +18,17 @@ import type {
   PressureCurveSettings,
 } from '../types/settings';
 import { resolveDualBrushConfig } from './dualBrushConfig';
+import {
+  isEngineBackendActive,
+  isWebEngineEnabled,
+  isWebEngineMode,
+  pushPenSamplesWeb,
+  pushTouchSamplesWeb,
+  waitForWebEngineReady,
+  webEngineReadyState,
+  webInvoke,
+  webListen,
+} from './engineTransport';
 import { isBuiltinSurfaceTextureUrl } from './proceduralBrushTips';
 
 type ToneDotShape = NonNullable<LayerItem['toneDotShape']>;
@@ -884,6 +895,13 @@ let tauriListenPromise: Promise<TauriListenFn> | null = null;
 
 async function getTauriInvoke(): Promise<TauriInvokeFn> {
   if (cachedTauriInvoke) return cachedTauriInvoke;
+  // TASK-208 web mode: route commands through the engine transport (ink-wasm)
+  // instead of the Tauri IPC channel. Not gated on the opt-in flag: pre-init
+  // calls reject into the callers' existing catch paths, same as Tauri would.
+  if (isWebEngineMode()) {
+    cachedTauriInvoke = webInvoke as unknown as TauriInvokeFn;
+    return cachedTauriInvoke;
+  }
   if (!tauriInvokePromise) {
     tauriInvokePromise = import('@tauri-apps/api/core')
       .then((m) => {
@@ -900,6 +918,14 @@ async function getTauriInvoke(): Promise<TauriInvokeFn> {
 
 async function getTauriListen(): Promise<TauriListenFn> {
   if (cachedTauriListen) return cachedTauriListen;
+  // TASK-208 web mode: engine events arrive as native-engine://* CustomEvents.
+  // Subscriptions are set up at app mount — BEFORE the canvas mount enables the
+  // engine — so this must not wait for the opt-in flag (webListen is harmless
+  // pre-init; the ready event is replayed for late subscribers by the transport).
+  if (isWebEngineMode()) {
+    cachedTauriListen = webListen as unknown as TauriListenFn;
+    return cachedTauriListen;
+  }
   if (!tauriListenPromise) {
     tauriListenPromise = import('@tauri-apps/api/event')
       .then((m) => {
@@ -1048,6 +1074,13 @@ function setCachedNativeActive(active: boolean) {
  * DirectComposition swapchain cleanly. Safe to call repeatedly.
  */
 export async function initNativeEngineBridge(): Promise<boolean> {
+  // TASK-208 web mode: the canvas mount owns engine startup; wait for its state.
+  if (isWebEngineMode() && isWebEngineEnabled()) {
+    const ready = await webEngineReadyState();
+    setCachedNativeActive(ready);
+    if (ready) installEngineCrashWatcher();
+    return ready;
+  }
   if (!isTauriDesktopRuntime()) {
     setCachedNativeActive(false);
     return false;
@@ -1082,6 +1115,10 @@ export async function initNativeEngineBridge(): Promise<boolean> {
  * Resolves immediately to `false` outside Tauri desktop runtimes (web / Vitest).
  */
 async function ensureNativeBridgeActive(): Promise<boolean> {
+  // TASK-208 web mode: delegate readiness to the transport (mount-owned init).
+  if (isWebEngineMode() && isWebEngineEnabled()) {
+    return webEngineReadyState();
+  }
   if (!isTauriDesktopRuntime()) return false;
   if (cachedNativeActive) return true;
   return initNativeEngineBridge();
@@ -1144,7 +1181,7 @@ export function parseCssColorToRgba(
 }
 
 async function invokeFireAndForget(cmd: string, args?: Record<string, unknown>): Promise<void> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return;
+  if (!cachedNativeActive || !isEngineBackendActive()) return;
   try {
     const invoke = await getTauriInvoke();
     await invoke(cmd, args);
@@ -1191,7 +1228,14 @@ export function setNativeStylusOnly(enabled: boolean): Promise<void> {
 export async function pushNativePenSamples(
   samples: NativeWebviewPenSample[]
 ): Promise<boolean> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime() || samples.length === 0) {
+  if (samples.length === 0) {
+    return false;
+  }
+  // TASK-208 web mode: packed Float32Array wasm boundary — never JSON.
+  if (isWebEngineMode() && isEngineBackendActive()) {
+    return pushPenSamplesWeb(samples);
+  }
+  if (!cachedNativeActive || !isEngineBackendActive()) {
     return false;
   }
   try {
@@ -1209,7 +1253,14 @@ export async function pushNativePenSamples(
 export async function pushNativeTouchSamples(
   samples: NativeWebviewTouchSample[]
 ): Promise<boolean> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime() || samples.length === 0) {
+  if (samples.length === 0) {
+    return false;
+  }
+  // TASK-208 web mode: packed Float32Array wasm boundary — never JSON.
+  if (isWebEngineMode() && isEngineBackendActive()) {
+    return pushTouchSamplesWeb(samples);
+  }
+  if (!cachedNativeActive || !isEngineBackendActive()) {
     return false;
   }
   try {
@@ -1286,7 +1337,7 @@ export async function flattenNativeDocument(
   docId?: string | null,
   options?: NativeFlattenOptions
 ): Promise<NativeFlattenedImage | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   try {
     const raw = await invokeNative<ArrayBuffer | Uint8Array>('native_engine_flatten_document', {
       docId: docId ?? null,
@@ -1309,7 +1360,7 @@ export async function renderNativeNavigatorPreview(params: {
   softProof?: NativeSoftProofConfig;
   applyValueCheck?: boolean;
 }): Promise<NativeFlattenedImage | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   try {
     const raw = await invokeNative<ArrayBuffer | Uint8Array>(
       'native_engine_render_navigator_preview',
@@ -1427,7 +1478,7 @@ export async function ensureNativeTextureUploaded(
   dataUrl: string | undefined | null,
   kind: 'tip' | 'paper'
 ): Promise<string | null> {
-  if (!dataUrl || typeof dataUrl !== 'string' || !cachedNativeActive || !isTauriDesktopRuntime()) {
+  if (!dataUrl || typeof dataUrl !== 'string' || !cachedNativeActive || !isEngineBackendActive()) {
     return null;
   }
   const hash = `${kind}:${fnv1aHashHex(dataUrl)}`;
@@ -1526,7 +1577,7 @@ export async function registerNativeToneTexture(
 /** True when the engine already holds a user tone texture (e.g. restored from an opened `.ink`). */
 export async function hasNativeToneTexture(id: string): Promise<boolean> {
   if (registeredToneTextureIds.has(id)) return true;
-  if (!isTauriDesktopRuntime() || !(await ensureNativeBridgeActive())) return false;
+  if (!isEngineBackendActive() || !(await ensureNativeBridgeActive())) return false;
   try {
     const has = await invokeNative<boolean>('native_engine_has_tone_texture', { id });
     if (has) registeredToneTextureIds.add(id);
@@ -1637,7 +1688,7 @@ export async function renderNativeBrushPreview(
   width: number,
   height: number
 ): Promise<NativeFlattenedImage | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   try {
     const config = await buildNativeBrushConfigPayload(tool, bs, primaryColor, secondaryColor, false);
     const raw = await invokeNative<ArrayBuffer | Uint8Array>('native_engine_render_brush_preview', {
@@ -1664,7 +1715,7 @@ export async function renderNativeScratchpadPreview(
   width: number,
   height: number
 ): Promise<NativeFlattenedImage | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   try {
     const config = await buildNativeBrushConfigPayload(tool, bs, primaryColor, secondaryColor, false);
     const raw = await invokeNative<ArrayBuffer | Uint8Array>(
@@ -2230,7 +2281,7 @@ export async function syncNativeFullBrushConfig(
   secondaryColor: string,
   isBgEraser = false
 ): Promise<void> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime() || !bs) return;
+  if (!cachedNativeActive || !isEngineBackendActive() || !bs) return;
   const seq = ++nativeBrushSyncSeq;
   try {
     const payload = await buildNativeBrushConfigPayload(
@@ -2258,7 +2309,7 @@ export function setNativePolicy(policy: NativeInteractionPolicy): Promise<void> 
 }
 
 export async function isNativeStrokeActive(): Promise<boolean> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return false;
+  if (!cachedNativeActive || !isEngineBackendActive()) return false;
   try {
     return Boolean(await invokeNative<boolean>('native_engine_is_stroke_active'));
   } catch {
@@ -2271,7 +2322,7 @@ export async function isNativeStrokeActive(): Promise<boolean> {
  * Wave 2B's `EngineCommand::BarrierFlushOrCancelStroke` (`native_flush_active_stroke`).
  */
 export async function flushNativeActiveStroke(commit: boolean = true): Promise<void> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return;
+  if (!cachedNativeActive || !isEngineBackendActive()) return;
   try {
     await invokeNative<void>('native_flush_active_stroke', { commit: Boolean(commit) });
   } catch {
@@ -2333,7 +2384,7 @@ export function setNativeCursorProOptions(options: NativeCursorProOptions): Prom
 export async function ensureNativeStrokeFlushedBeforeHistory(
   commitOrTimeout: boolean | number = true
 ): Promise<void> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return;
+  if (!cachedNativeActive || !isEngineBackendActive()) return;
   const commit = typeof commitOrTimeout === 'boolean' ? commitOrTimeout : true;
   await flushNativeActiveStroke(commit);
 }
@@ -2343,7 +2394,7 @@ export function clearNativeCanvas(): Promise<void> {
 }
 
 export async function getNativeDiagnostics(): Promise<NativeEngineDiagnostics | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   try {
     return await invokeNative<NativeEngineDiagnostics>('native_engine_get_diagnostics');
   } catch {
@@ -2369,6 +2420,13 @@ export async function createNativeDocument(params: {
 }): Promise<NativeDocumentMetaSnapshot | null> {
   if (!params || typeof params !== 'object') {
     return null;
+  }
+  // TASK-208 web: at cold start the WASM engine spawns when the workspace mounts —
+  // which happens right after this call (setAppView runs in the same handler).
+  // Wait for the engine instead of dropping the document creation.
+  if (isWebEngineMode() && !isEngineBackendActive()) {
+    const ready = await waitForWebEngineReady(15_000);
+    if (!ready) return null;
   }
   const active = await ensureNativeBridgeActive();
   if (!active) {
@@ -2554,7 +2612,7 @@ export async function switchNativeDocument(
   docId: string
 ): Promise<NativeDocumentMetaSnapshot | null> {
   if (!cachedNativeActive && !(await ensureNativeBridgeActive())) return null;
-  if (!isTauriDesktopRuntime()) return null;
+  if (!isEngineBackendActive()) return null;
   try {
     return await invokeNative<NativeDocumentMetaSnapshot>('native_engine_switch_document', {
       docId,
@@ -2565,7 +2623,7 @@ export async function switchNativeDocument(
 }
 
 export async function closeNativeDocument(docId: string): Promise<boolean> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return false;
+  if (!cachedNativeActive || !isEngineBackendActive()) return false;
   try {
     return await invokeNative<boolean>('native_engine_close_document', { docId });
   } catch {
@@ -2698,7 +2756,7 @@ export function setNativeActiveLayer(
   docId: string,
   layerId: string | null
 ): Promise<void> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime() || !docId) return Promise.resolve();
+  if (!cachedNativeActive || !isEngineBackendActive() || !docId) return Promise.resolve();
   return invokeFireAndForget('native_engine_set_active_layer', {
     docId,
     layerId: layerId ?? null,
@@ -2711,7 +2769,7 @@ export async function setNativeCanvasTexture(
   recordHistory: boolean = true,
   options?: { hasBeforeOverride?: boolean; beforeCanvasTexture?: CanvasTextureSettings | null }
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!docId || !isTauriDesktopRuntime()) return null;
+  if (!docId || !isEngineBackendActive()) return null;
   const active = await ensureNativeBridgeActive();
   if (!active) return null;
   try {
@@ -2746,7 +2804,7 @@ export async function syncNativeDocumentMeta(
     workTimeMs?: number;
   }
 ): Promise<void> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime() || !docId) return;
+  if (!cachedNativeActive || !isEngineBackendActive() || !docId) return;
   await invokeNative<void>('native_engine_sync_document_meta', {
     docId,
     name: meta.name ?? null,
@@ -2765,7 +2823,7 @@ export async function clearNativeLayer(
   layerId: string,
   recordHistory: boolean = true
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   return invokeNative<NativeDocumentMetaSnapshot>('native_engine_clear_layer', {
     docId,
     layerId,
@@ -2779,7 +2837,7 @@ export async function setNativeBackgroundColor(
   hex: string,
   recordHistory: boolean = true
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   return invokeNative<NativeDocumentMetaSnapshot>('native_engine_set_background_color', {
     docId,
     layerId,
@@ -2792,7 +2850,7 @@ export async function mergeNativeDown(
   docId: string,
   srcLayerId: string
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   return invokeNative<NativeDocumentMetaSnapshot>('native_engine_merge_down', {
     docId,
     srcLayerId,
@@ -2804,7 +2862,7 @@ export async function mergeNativeFolder(
   folderId: string,
   newLayerId: string
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   return invokeNative<NativeDocumentMetaSnapshot>('native_engine_merge_folder', {
     docId,
     folderId,
@@ -2817,7 +2875,7 @@ export async function mergeNativeVisibleToNewLayer(
   newLayerId: string,
   name: string
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   return invokeNative<NativeDocumentMetaSnapshot | null>(
     'native_engine_merge_visible_to_new_layer',
     {
@@ -2834,7 +2892,7 @@ export async function addNativeLayerMask(
   defaultValue: number = 255,
   recordHistory: boolean = true
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   return invokeNative<NativeDocumentMetaSnapshot>('native_engine_add_mask', {
     docId,
     layerId,
@@ -2849,7 +2907,7 @@ export async function removeNativeLayerMask(
   applyToRaster: boolean = false,
   recordHistory: boolean = true
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   return invokeNative<NativeDocumentMetaSnapshot>('native_engine_remove_mask', {
     docId,
     layerId,
@@ -2867,7 +2925,7 @@ export async function resizeNativeCanvas(params: {
   bgHex?: string;
   recordHistory?: boolean;
 }): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   return invokeNative<NativeDocumentMetaSnapshot>('native_engine_resize_canvas', {
     docId: params.docId,
     dimensions: params.dimensions,
@@ -2898,7 +2956,7 @@ export async function ingestNativeDirtyRect(params: {
   peerId?: string;
   strokeId?: string;
 }): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   const invoke = await getTauriInvoke();
   const payload =
     params.bytes.byteOffset === 0 && params.bytes.byteLength === params.bytes.buffer.byteLength
@@ -2928,12 +2986,12 @@ export async function ingestNativeDirtyRect(params: {
 // ---------------------------------------------------------------------------
 
 export async function nativeUndo(docId: string): Promise<NativeHistoryMutationResult | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   return invokeNative<NativeHistoryMutationResult>('native_engine_undo', { docId });
 }
 
 export async function nativeRedo(docId: string): Promise<NativeHistoryMutationResult | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   return invokeNative<NativeHistoryMutationResult>('native_engine_redo', { docId });
 }
 
@@ -2941,7 +2999,7 @@ export async function nativeJumpHistory(
   docId: string,
   targetIndex: number
 ): Promise<NativeHistoryMutationResult | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   return invokeNative<NativeHistoryMutationResult>('native_engine_jump_history', {
     docId,
     targetIndex,
@@ -2953,7 +3011,7 @@ export async function nativeSelectiveUndo(
   peerId?: string | number | null,
   strokeId?: string | null
 ): Promise<NativeHistoryMutationResult | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   return invokeNative<NativeHistoryMutationResult>('native_engine_selective_undo', {
     docId,
     peerId: peerId !== undefined && peerId !== null ? String(peerId) : null,
@@ -2965,7 +3023,7 @@ export async function nativeSelectiveRedo(
   docId: string,
   peerId?: string | number | null
 ): Promise<NativeHistoryMutationResult | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   return invokeNative<NativeHistoryMutationResult>('native_engine_selective_redo', {
     docId,
     peerId: peerId !== undefined && peerId !== null ? String(peerId) : null,
@@ -2980,7 +3038,7 @@ export async function nativePushHistoryMeta(params: {
   documentStateDelta?: unknown;
   coalesceKey?: string;
 }): Promise<NativeHistoryStateSnapshot | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   return invokeNative<NativeHistoryStateSnapshot>('native_engine_push_history_meta', {
     docId: params.docId,
     actionType: params.actionType,
@@ -2992,7 +3050,7 @@ export async function nativePushHistoryMeta(params: {
 }
 
 export async function nativeGetHistory(docId: string): Promise<NativeHistoryStateSnapshot | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   try {
     return await invokeNative<NativeHistoryStateSnapshot>('native_engine_get_history', { docId });
   } catch {
@@ -3004,7 +3062,7 @@ export async function nativeResetHistory(
   docId: string,
   label?: string
 ): Promise<NativeHistoryStateSnapshot | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   try {
     return await invokeNative<NativeHistoryStateSnapshot>('native_engine_reset_history', {
       docId,
@@ -3020,7 +3078,7 @@ export async function nativeResetHistory(
 // ---------------------------------------------------------------------------
 
 export async function getNativeMemoryStats(): Promise<NativeMemoryStats | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   try {
     return await invokeNative<NativeMemoryStats>('native_engine_get_memory_stats');
   } catch {
@@ -3031,7 +3089,7 @@ export async function getNativeMemoryStats(): Promise<NativeMemoryStats | null> 
 export async function setNativeMemoryBudget(
   input: NativeMemoryBudgetInput
 ): Promise<NativeMemoryStats | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   try {
     return await invokeNative<NativeMemoryStats>('native_engine_set_memory_budget', { input });
   } catch {
@@ -3040,7 +3098,7 @@ export async function setNativeMemoryBudget(
 }
 
 export async function purgeNativeMemory(): Promise<NativeMemoryStats | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   try {
     return await invokeNative<NativeMemoryStats>('native_engine_purge_memory');
   } catch {
@@ -3062,7 +3120,7 @@ export async function captureNativeTimelapseFrame(params: {
   maxDim?: number;
   captureArea?: string;
 }): Promise<NativeTimelapseCaptureResult | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   return invokeNative<NativeTimelapseCaptureResult>('native_engine_capture_timelapse_frame', {
     docId: params.docId,
     sessionId: params.sessionId,
@@ -3077,7 +3135,7 @@ export async function nativeRecoveryCheckpoint(
   sessionId: string,
   manifestJson?: string
 ): Promise<NativeRecoveryCheckpointResult | null> {
-  if (!cachedNativeActive || !isTauriDesktopRuntime()) return null;
+  if (!cachedNativeActive || !isEngineBackendActive()) return null;
   return invokeNative<NativeRecoveryCheckpointResult>('native_engine_recovery_checkpoint', {
     docId,
     sessionId,
@@ -3100,7 +3158,9 @@ export async function nativeRecoveryRestore(
 // ---------------------------------------------------------------------------
 
 function subscribeTauriEvent<T>(eventName: string, handler: (payload: T) => void): () => void {
-  if (!isTauriDesktopRuntime()) return () => {};
+  // Web mode subscribes through the transport's window-event bus even before the
+  // engine is enabled (subscriptions happen at app mount; events flow later).
+  if (!isTauriDesktopRuntime() && !isWebEngineMode()) return () => {};
   let unlistenFn: (() => void) | null = null;
   let disposed = false;
 
@@ -3249,7 +3309,7 @@ export function subscribeNativeViewportInvalidated(cb: () => void): () => void {
  * initialization error (if any), and path to `engine.log`. Returns `null` outside Tauri desktop.
  */
 export async function getNativeEngineStatus(): Promise<NativeEngineStatus | null> {
-  if (!isTauriDesktopRuntime()) return null;
+  if (!isEngineBackendActive()) return null;
   try {
     const invoke = await getTauriInvoke();
     const status = await invoke<NativeEngineStatus>('native_engine_get_status');
@@ -3268,7 +3328,7 @@ export async function getNativeEngineStatus(): Promise<NativeEngineStatus | null
  * again instead of the CPU renderer. Returns an error message on failure.
  */
 export async function retryNativeEngineGpu(): Promise<string | null> {
-  if (!isTauriDesktopRuntime()) return null;
+  if (!isEngineBackendActive()) return null;
   try {
     const invoke = await getTauriInvoke();
     await invoke('native_engine_retry_gpu');
@@ -3319,7 +3379,7 @@ export function getNativeEngineCrashMessage(): string | null {
  * `ink:native-engine-crashed` (detail: message) for UI that wants to tell the user.
  */
 function installEngineCrashWatcher(): void {
-  if (engineCrashWatcherInstalled || !isTauriDesktopRuntime()) return;
+  if (engineCrashWatcherInstalled || !isEngineBackendActive()) return;
   engineCrashWatcherInstalled = true;
   subscribeTauriEvent<string[]>(EVENT_BRUSH_TEXTURES_EVICTED, (evictedHashes) => {
     if (Array.isArray(evictedHashes)) {

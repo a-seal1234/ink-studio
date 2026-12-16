@@ -106,7 +106,7 @@ pub fn emit_ready(doc_id: &str) {
 }
 
 /// Drain every pending engine event into the DOM. Returns the number emitted.
-pub fn drain(app: &mut crate::app::WasmApp) -> usize {
+pub fn drain(app: &mut super::app::WasmApp) -> usize {
     let mut count = 0;
     loop {
         match app.handle.events().try_recv() {

@@ -47,6 +47,7 @@ import { isWorkspaceInteractionActive } from '../../utils/workspacePointerGuard'
 import { artworkTimeTracker } from '../../utils/artworkTimeTracker';
 import { recoveryService } from '../../services/recoveryService';
 import { toolStoreActions, uiStoreActions, useToolStore, useUiStore } from '../../stores';
+import { isWebEngineMode } from '../../utils/engineTransport';
 import { extractCoalescedEvents, extractPredictedEvents } from './types';
 
 export type PalmRejectionMode = 'smart' | 'pen-only' | 'off';
@@ -1789,6 +1790,11 @@ export function useCanvasPointerHandlers({
       }
       if (e.pointerType === 'pen') {
         beginNativeWebviewPenBridge(e);
+      } else if (e.pointerType === 'mouse' && isWebEngineMode()) {
+        // Web has no native OS mouse hook (Tauri desktop feeds the engine via a
+        // low-level mouse hook); route mouse strokes through the pen bridge so
+        // browser/mouse input draws like the stylus path.
+        beginNativeWebviewPenBridge(e);
       } else if (e.pointerType === 'touch') {
         artworkTimeTracker.recordArtworkAction();
         beginNativeWebviewTouchBridge(
@@ -1829,7 +1835,12 @@ export function useCanvasPointerHandlers({
   };
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLElement>) => {
-    if (activeNativePenPointerIdRef.current === e.pointerId && e.pointerType === 'pen') {
+    // Web mouse strokes ride the pen bridge (see handleCanvasPointerDown).
+    const isWebMouseStroke = e.pointerType === 'mouse' && isWebEngineMode();
+    if (
+      activeNativePenPointerIdRef.current === e.pointerId &&
+      (e.pointerType === 'pen' || isWebMouseStroke)
+    ) {
       e.preventDefault();
       const hasLivePressure =
         typeof e.pressure === 'number' && Number.isFinite(e.pressure) && e.pressure > 0.01;

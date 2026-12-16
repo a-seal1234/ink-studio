@@ -1,21 +1,25 @@
 //! TASK-208 — command mapping: `native_engine_*` (Tauri IPC names) → WASM engine ops.
 //!
-//! Phase A scope: the Core Drawing backbone needed to prove the full loop on Web
-//! (viewport/camera/visible, stroke samples, undo/redo, layers, doc state, brush config).
-//! Replicates `src-tauri/src/native_docs.rs` + `native_engine.rs` handler logic against
-//! `EngineHandle::documents()` (the same shared `DocumentManager` the native path uses).
-//! Commands outside this scope return a clear "not wired" error; the TS transport
-//! (phase B) maps them to no-op stubs per the TASK-208 design rules.
+//! Core Drawing set replicated from `src-tauri/src/native_docs.rs` + `native_tools.rs`
+//! handler logic against `EngineHandle::documents()` (the same shared `DocumentManager`
+//! the native path uses). Collab probe/finish is native-only and skipped on Web.
+//! Storage/IO + native-only groups return safe no-op values so the React UI never sees
+//! an unhandled rejection (full OPFS persistence lands in TASK-209).
 
-use crate::app::WasmApp;
+use super::app::WasmApp;
 use ink_engine::types::{CameraState, EngineCommand, NativeInputSample, ViewportRect};
 use serde_json::{json, Value};
+
+// ---- arg helpers (camelCase, Tauri IPC style) ----
 
 fn f32_arg(args: &Value, key: &str, default: f32) -> f32 {
     args.get(key).and_then(Value::as_f64).unwrap_or(default as f64) as f32
 }
 fn u32_arg(args: &Value, key: &str, default: u32) -> u32 {
     args.get(key).and_then(Value::as_u64).unwrap_or(default as u64) as u32
+}
+fn u64_arg(args: &Value, key: &str) -> Option<u64> {
+    args.get(key).and_then(Value::as_u64)
 }
 fn i32_arg(args: &Value, key: &str, default: i32) -> i32 {
     args.get(key).and_then(Value::as_i64).unwrap_or(default as i64) as i32
@@ -31,46 +35,124 @@ fn doc_id_of(app: &WasmApp, args: &Value) -> String {
     str_arg(args, "docId").unwrap_or_else(|| app.doc_id.clone())
 }
 
-/// Snapshot the document meta (or None when the doc is gone) as JSON.
-fn doc_state_json(app: &WasmApp, doc_id: &str) -> Result<Value, String> {
-    let docs = app.handle.documents();
-    let mgr = docs.read();
-    let Some(doc) = mgr.get_document(doc_id).or_else(|| mgr.active_document()) else {
-        return Err(format!("Document not found: {doc_id}"));
-    };
+/// Parse a required/optional typed arg out of the JSON args.
+fn typed_arg<T: for<'de> serde::Deserialize<'de>>(args: &Value, key: &str) -> Result<Option<T>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => serde_json::from_value::<T>(v.clone())
+            .map(Some)
+            .map_err(|e| format!("{key}: {e}")),
+    }
+}
+
+/// Snapshot a document as JSON.
+fn snap_json(doc: &ink_engine::document::Document) -> Result<Value, String> {
     serde_json::to_value(doc.snapshot_meta()).map_err(|e| e.to_string())
 }
 
-/// barrier-flush → mutate → sync, mirroring native_docs::undo/redo.
-fn history_mutation(app: &mut WasmApp, args: &Value, redo: bool) -> Result<Value, String> {
+/// barrier-flush (optional) → mutate via DocumentManager → sync, mirroring native_docs.
+fn doc_mutation<T>(
+    app: &mut WasmApp,
+    args: &Value,
+    barrier: bool,
+    f: impl FnOnce(&mut ink_engine::document::Document) -> Result<T, String>,
+) -> Result<T, String> {
     let doc_id = doc_id_of(app, args);
-    app.handle.barrier_flush_active_stroke(true);
+    if barrier {
+        app.handle.barrier_flush_active_stroke(true);
+    }
     let result = {
         let docs = app.handle.documents();
         let mut mgr = docs.write();
-        let scratch = std::sync::Arc::clone(mgr.scratch_backend());
         let doc = mgr
             .get_document_mut(&doc_id)
             .ok_or_else(|| format!("Document not found: {doc_id}"))?;
-        let _change = if redo {
-            doc.redo_with_scratch(Some(scratch.as_ref()))
-        } else {
-            doc.undo_with_scratch(Some(scratch.as_ref()))
-        };
-        // Phase A: simplified result — phase B aligns with src-tauri's
-        // NativeHistoryMutationResult shape (doc/dimensionsChanged/layersChanged/changedTiles).
-        json!({
-            "ok": true,
-            "doc": serde_json::to_value(doc.snapshot_meta()).map_err(|e| e.to_string())?,
-        })
+        f(doc)?
     };
     app.handle.send_command(EngineCommand::SyncActiveDocument);
     Ok(result)
 }
 
+// ---- packed Float32Array sample parsing (phase-B hot path; no JSON) ----
+
+/// Per-sample float layout: physX, physY, pressure, tiltX, tiltY, twist, timestampMs, phase, buttons.
+pub const F32_SAMPLE_FLOATS: usize = 9;
+
+pub fn parse_f32_samples(buf: &[f32], backend: u8) -> Result<Vec<NativeInputSample>, String> {
+    if buf.len() % F32_SAMPLE_FLOATS != 0 {
+        return Err(format!(
+            "sample buffer length {} is not a multiple of {}",
+            buf.len(),
+            F32_SAMPLE_FLOATS
+        ));
+    }
+    let count = buf.len() / F32_SAMPLE_FLOATS;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let s = &buf[i * F32_SAMPLE_FLOATS..(i + 1) * F32_SAMPLE_FLOATS];
+        out.push(NativeInputSample {
+            phys_x: s[0],
+            phys_y: s[1],
+            pressure: s[2],
+            tilt_x: s[3],
+            tilt_y: s[4],
+            twist: s[5],
+            timestamp_ms: s[6] as f64,
+            buttons: s[8] as u16,
+            phase: s[7] as u8,
+            backend,
+        });
+    }
+    Ok(out)
+}
+
+// ---- JSON sample parsing (phase-A proof page compatibility) ----
+
+pub fn parse_pen_samples(samples: &Value) -> Result<Vec<NativeInputSample>, String> {
+    let arr = samples.as_array().ok_or("samples must be an array")?;
+    let mut out = Vec::with_capacity(arr.len());
+    for s in arr {
+        out.push(NativeInputSample {
+            phys_x: f32_arg(s, "physX", 0.0),
+            phys_y: f32_arg(s, "physY", 0.0),
+            pressure: f32_arg(s, "pressure", 0.5),
+            tilt_x: f32_arg(s, "tiltX", 0.0),
+            tilt_y: f32_arg(s, "tiltY", 0.0),
+            twist: f32_arg(s, "twist", 0.0),
+            timestamp_ms: s.get("timestampMs").and_then(Value::as_f64).unwrap_or(0.0),
+            buttons: if s.get("phase").and_then(Value::as_u64) == Some(1) { 1 } else { 0 },
+            phase: s.get("phase").and_then(Value::as_u64).unwrap_or(2) as u8,
+            backend: 3, // WebView pointer (mouse/pen) — ring/backend the TASK-207 spike proved
+        });
+    }
+    Ok(out)
+}
+
+pub fn parse_touch_samples(samples: &Value) -> Result<Vec<NativeInputSample>, String> {
+    let arr = samples.as_array().ok_or("samples must be an array")?;
+    let mut out = Vec::with_capacity(arr.len());
+    for s in arr {
+        out.push(NativeInputSample {
+            phys_x: f32_arg(s, "physX", 0.0),
+            phys_y: f32_arg(s, "physY", 0.0),
+            pressure: f32_arg(s, "pressure", 0.5),
+            tilt_x: 0.0,
+            tilt_y: 0.0,
+            twist: 0.0,
+            timestamp_ms: s.get("timestampMs").and_then(Value::as_f64).unwrap_or(0.0),
+            buttons: 1,
+            phase: s.get("phase").and_then(Value::as_u64).unwrap_or(2) as u8,
+            backend: 4, // WebView finger touch → winink ring (mirrors the native bridge)
+        });
+    }
+    Ok(out)
+}
+
+// ---- dispatch ----
+
 pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, String> {
     match cmd {
-        // ---- viewport / camera / visibility (EngineCommand) ----
+        // ================= viewport / camera / visibility =================
         "native_engine_set_viewport" => {
             let vp = ViewportRect {
                 x_px: i32_arg(&args, "xPx", 0),
@@ -100,18 +182,73 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
             Ok(json!(null))
         }
         "native_engine_set_occluded_rects" => {
-            // Web has no native occluder rects; accept-and-ignore keeps React quiet.
+            // Web occluders are the same UI rects the native path sends; forward when present.
+            if let Some(rects) = typed_arg::<Vec<ink_engine::types::UiRect>>(&args, "rects")? {
+                app.handle.send_command(EngineCommand::SetOccludedRects(rects));
+            }
             Ok(json!(null))
         }
+        "native_engine_set_show_checkerboard" => {
+            app.handle.send_command(EngineCommand::SetShowCheckerboard(
+                bool_arg(&args, "visible", false),
+            ));
+            Ok(json!(null))
+        }
+        "native_engine_set_background_color" => {
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let hex = str_arg(&args, "hex").ok_or("hex required")?;
+            let record_history = bool_arg(&args, "recordHistory", true);
+            doc_mutation(app, &args, true, move |doc| {
+                // Collab probe/finish is native-only → skipped on Web (TASK-208 stub).
+                doc.set_background_color(&layer_id, &hex, record_history)
+                    .map_err(|e| e.to_string())?;
+                snap_json(doc)
+            })
+        }
 
-        // ---- history ----
+        // ================= history =================
         "native_engine_undo" => history_mutation(app, &args, false),
         "native_engine_redo" => history_mutation(app, &args, true),
+        "native_engine_jump_history" => {
+            let target = u64_arg(&args, "targetIndex").unwrap_or(0) as usize;
+            let doc_id = doc_id_of(app, &args);
+            app.handle.barrier_flush_active_stroke(true);
+            let result = {
+                let docs = app.handle.documents();
+                let mut mgr = docs.write();
+                let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+                let doc = mgr
+                    .get_document_mut(&doc_id)
+                    .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+                let _change = doc.jump_to_history_with_scratch(target, Some(scratch.as_ref()));
+                json!({
+                    "ok": true,
+                    "history": serde_json::to_value(doc.history.snapshot()).map_err(|e| e.to_string())?,
+                    "doc": snap_json(doc)?,
+                })
+            };
+            app.handle.send_command(EngineCommand::SyncActiveDocument);
+            Ok(result)
+        }
+        "native_engine_get_history" => {
+            let doc_id = doc_id_of(app, &args);
+            let docs = app.handle.documents();
+            let mgr = docs.read();
+            let doc = mgr
+                .get_document(&doc_id)
+                .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+            serde_json::to_value(doc.history.snapshot()).map_err(|e| e.to_string())
+        }
 
-        // ---- document state queries ----
+        // ================= document state queries =================
         "native_engine_get_document_state" => {
             let doc_id = doc_id_of(app, &args);
-            doc_state_json(app, &doc_id)
+            let docs = app.handle.documents();
+            let mgr = docs.read();
+            let Some(doc) = mgr.get_document(&doc_id).or_else(|| mgr.active_document()) else {
+                return Err(format!("Document not found: {doc_id}"));
+            };
+            snap_json(doc)
         }
         "native_engine_get_status" | "native_engine_get_diagnostics" => {
             serde_json::to_value(app.handle.diagnostics()).map_err(|e| e.to_string())
@@ -119,112 +256,366 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
         "native_engine_is_active" => Ok(json!(true)),
         "native_engine_is_stroke_active" => Ok(json!(app.handle.is_stroke_active())),
 
-        // ---- layers ----
+        // ================= layers =================
         "native_engine_add_layer" => {
-            let doc_id = doc_id_of(app, &args);
-            let meta: ink_engine::document::types::LayerNodeMeta =
-                serde_json::from_value(args.get("meta").cloned().unwrap_or(Value::Null))
-                    .map_err(|e| format!("add_layer meta: {e}"))?;
+            // The bridge sends the layer meta under `layer` (Tauri IPC shape);
+            // accept `meta` too for direct/test callers.
+            let meta: ink_engine::document::types::LayerNodeMeta = typed_arg(&args, "layer")?
+                .or(typed_arg(&args, "meta")?)
+                .ok_or("layer meta required")?;
             let insert_index = args.get("insertIndex").and_then(Value::as_u64).map(|i| i as usize);
             let record_history = bool_arg(&args, "recordHistory", true);
-            app.handle.barrier_flush_active_stroke(true);
+            doc_mutation(app, &args, true, move |doc| {
+                doc.add_layer(meta, insert_index, true, record_history);
+                snap_json(doc)
+            })
+        }
+        "native_engine_delete_layer" => {
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let record_history = bool_arg(&args, "recordHistory", true);
+            doc_mutation(app, &args, true, move |doc| {
+                doc.delete_layer(&layer_id, record_history).map_err(|e| e.to_string())?;
+                snap_json(doc)
+            })
+        }
+        "native_engine_duplicate_layer" => {
+            let source = str_arg(&args, "sourceLayerId").ok_or("sourceLayerId required")?;
+            let new_id = str_arg(&args, "newLayerId").ok_or("newLayerId required")?;
+            let record_history = bool_arg(&args, "recordHistory", true);
+            doc_mutation(app, &args, true, move |doc| {
+                doc.duplicate_layer(&source, &new_id, record_history)
+                    .map_err(|e| e.to_string())?;
+                snap_json(doc)
+            })
+        }
+        "native_engine_reorder_layers" => {
+            let ordered: Vec<String> = typed_arg(&args, "orderedIds")?.ok_or("orderedIds required")?;
+            let parent_overrides: Option<std::collections::HashMap<String, Option<String>>> =
+                typed_arg(&args, "parentOverrides")?;
+            let record_history = bool_arg(&args, "recordHistory", true);
+            doc_mutation(app, &args, false, move |doc| {
+                doc.reorder_layers(&ordered, parent_overrides.as_ref(), record_history)
+                    .map_err(|e| e.to_string())?;
+                snap_json(doc)
+            })
+        }
+        "native_engine_update_layer" => {
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let patch: ink_engine::document::types::LayerPropsPatch =
+                typed_arg(&args, "patch")?.ok_or("patch required")?;
+            let doc_id = doc_id_of(app, &args);
             let result = {
                 let docs = app.handle.documents();
                 let mut mgr = docs.write();
+                let scratch = std::sync::Arc::clone(mgr.scratch_backend());
                 let doc = mgr
                     .get_document_mut(&doc_id)
                     .ok_or_else(|| format!("Document not found: {doc_id}"))?;
-                doc.add_layer(meta, insert_index, true, record_history);
-                serde_json::to_value(doc.snapshot_meta()).map_err(|e| e.to_string())?
+                doc.update_layer_props(&layer_id, patch, Some(scratch.as_ref()))
+                    .map_err(|e| e.to_string())?;
+                snap_json(doc)?
             };
             app.handle.send_command(EngineCommand::SyncActiveDocument);
             Ok(result)
         }
+        "native_engine_sync_layers" => {
+            let layers: Vec<ink_engine::document::types::LayerNodeMeta> =
+                typed_arg(&args, "layers")?.ok_or("layers required")?;
+            let active_layer_id = str_arg(&args, "activeLayerId");
+            let record_history = bool_arg(&args, "recordHistory", true);
+            let history_label = str_arg(&args, "historyLabel");
+            doc_mutation(app, &args, true, move |doc| {
+                let before_layers = record_history
+                    .then(|| doc.layers.iter().map(|l| l.meta.clone()).collect::<Vec<_>>());
+                let before_active = record_history
+                    .then(|| doc.active_layer_id.clone())
+                    .flatten();
+                let before_grids = if record_history {
+                    let incoming: std::collections::HashSet<&str> =
+                        layers.iter().map(|l| l.id.as_str()).collect();
+                    doc.layers
+                        .iter()
+                        .filter(|l| !incoming.contains(l.meta.id.as_str()))
+                        .map(|l| (l.meta.id.clone(), l.grid.clone_cow()))
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                doc.sync_layers_metadata(layers, active_layer_id);
+                if let Some(bl) = before_layers {
+                    let target_id = doc.active_layer_id.clone(); // already Option<String>
+                    doc.record_tree_history(
+                        "layer",
+                        history_label.unwrap_or_else(|| "Update Layers".to_string()),
+                        target_id,
+                        bl,
+                        before_active,
+                        before_grids,
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                    );
+                }
+                snap_json(doc)
+            })
+        }
         "native_engine_set_active_layer" => {
-            let doc_id = doc_id_of(app, &args);
             let layer_id = str_arg(&args, "layerId");
-            app.handle.barrier_flush_active_stroke(true);
-            let changed = {
+            doc_mutation(app, &args, true, move |doc| {
+                let _changed = doc.set_active_layer(layer_id);
+                Ok(json!(null))
+            })
+        }
+        "native_engine_clear_layer" => {
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let record_history = bool_arg(&args, "recordHistory", true);
+            doc_mutation(app, &args, true, move |doc| {
+                doc.clear_layer(&layer_id, record_history).map_err(|e| e.to_string())?;
+                snap_json(doc)
+            })
+        }
+        "native_engine_merge_down" => {
+            let src = str_arg(&args, "srcLayerId").ok_or("srcLayerId required")?;
+            doc_mutation(app, &args, true, move |doc| {
+                doc.merge_down(&src, None).map_err(|e| e.to_string())?;
+                snap_json(doc)
+            })
+        }
+        "native_engine_merge_folder" => {
+            let folder = str_arg(&args, "folderId").ok_or("folderId required")?;
+            let new_id = str_arg(&args, "newLayerId").ok_or("newLayerId required")?;
+            doc_mutation(app, &args, true, move |doc| {
+                doc.merge_folder(&folder, &new_id, None).map_err(|e| e.to_string())?;
+                snap_json(doc)
+            })
+        }
+        "native_engine_merge_visible_to_new_layer" => {
+            // Needs the src-tauri flatten helper (GPU/CPU flatten + CoW insert); native-only
+            // in TASK-208 — null mirrors the native Ok(None) "nothing visible" result.
+            Ok(json!(null))
+        }
+
+        // ================= masks =================
+        "native_engine_add_mask" => {
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let default_value = u32_arg(&args, "defaultValue", 255) as u8;
+            let record_history = bool_arg(&args, "recordHistory", true);
+            doc_mutation(app, &args, true, move |doc| {
+                doc.add_layer_mask(&layer_id, default_value, record_history)
+                    .map_err(|e| e.to_string())?;
+                snap_json(doc)
+            })
+        }
+        "native_engine_remove_mask" => {
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let apply_to_raster = bool_arg(&args, "applyToRaster", false);
+            let record_history = bool_arg(&args, "recordHistory", true);
+            doc_mutation(app, &args, true, move |doc| {
+                doc.remove_layer_mask(&layer_id, apply_to_raster, record_history, None)
+                    .map_err(|e| e.to_string())?;
+                snap_json(doc)
+            })
+        }
+        "native_engine_set_mask_mode" => {
+            app.handle
+                .send_command(EngineCommand::SetMaskMode(bool_arg(&args, "enabled", false)));
+            Ok(json!(null))
+        }
+
+        // ================= documents =================
+        "native_engine_create_document" => {
+            let doc_id = str_arg(&args, "docId").unwrap_or_else(|| format!("doc-{}", app.frames));
+            let name = str_arg(&args, "name").unwrap_or_else(|| "Untitled".to_string());
+            // The bridge sends nested `dimensions: { width, height, dpi }` (Tauri IPC
+            // shape); flat width/height also accepted for direct/test callers.
+            let dims_node = args.get("dimensions").filter(|d| d.is_object());
+            let dims_src = dims_node.unwrap_or(&args);
+            let width = u32_arg(dims_src, "width", 800);
+            let height = u32_arg(dims_src, "height", 600);
+            let dpi = u32_arg(dims_src, "dpi", 300);
+            let background_hex =
+                str_arg(&args, "backgroundHex").unwrap_or_else(|| "#FFFFFF".into());
+            let default_tone = f32_arg(&args, "defaultToneFrequency", 0.0);
+            let color_mode: ink_engine::document::types::CanvasColorMode =
+                typed_arg(&args, "colorMode")?.unwrap_or_default();
+            let snap = {
+                let docs = app.handle.documents();
+                let mut mgr = docs.write();
+                let dimensions = ink_engine::document::types::CanvasDimensions {
+                    width,
+                    height,
+                    dpi,
+                };
+                let snap = mgr.create_document_with_texture(
+                    &doc_id,
+                    &name,
+                    dimensions,
+                    color_mode,
+                    &background_hex,
+                    default_tone,
+                    None,
+                );
+                let _ = mgr.enforce_memory_budget();
+                snap
+            };
+            app.handle.send_command(EngineCommand::SyncActiveDocument);
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        "native_engine_switch_document" => {
+            let doc_id = str_arg(&args, "docId").ok_or("docId required")?;
+            let snap = {
+                let docs = app.handle.documents();
+                let mut mgr = docs.write();
+                mgr.switch_document(&doc_id)?
+            };
+            app.handle.send_command(EngineCommand::SyncActiveDocument);
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        "native_engine_close_document" => {
+            let doc_id = str_arg(&args, "docId").ok_or("docId required")?;
+            let closed = {
+                let docs = app.handle.documents();
+                let mut mgr = docs.write();
+                mgr.close_document(&doc_id)
+            };
+            app.handle.send_command(EngineCommand::SyncActiveDocument);
+            Ok(json!(closed))
+        }
+        "native_engine_sync_document_meta" => {
+            let doc_id = doc_id_of(app, &args);
+            {
                 let docs = app.handle.documents();
                 let mut mgr = docs.write();
                 let doc = mgr
                     .get_document_mut(&doc_id)
                     .ok_or_else(|| format!("Document not found: {doc_id}"))?;
-                doc.set_active_layer(layer_id)
-            };
-            if changed {
-                app.handle.send_command(EngineCommand::SyncActiveDocument);
+                if let Some(n) = str_arg(&args, "name") {
+                    if !n.trim().is_empty() {
+                        doc.name = n;
+                    }
+                }
+                if let Some(wt) = u64_arg(&args, "workTimeMs") {
+                    doc.work_time_ms = wt;
+                }
             }
             Ok(json!(null))
         }
-        "native_engine_clear_layer" => {
-            let doc_id = doc_id_of(app, &args);
-            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+        "native_engine_resize_canvas" => {
+            let new_dims: ink_engine::document::types::CanvasDimensions =
+                typed_arg(&args, "newDims")?.ok_or("newDims required")?;
+            let offset_x = i32_arg(&args, "offsetX", 0);
+            let offset_y = i32_arg(&args, "offsetY", 0);
+            let scale_content = bool_arg(&args, "scaleContent", false);
+            let bg_hex = str_arg(&args, "bgHex").unwrap_or_else(|| "#FFFFFF".into());
             let record_history = bool_arg(&args, "recordHistory", true);
+            let doc_id = doc_id_of(app, &args);
             app.handle.barrier_flush_active_stroke(true);
             let result = {
                 let docs = app.handle.documents();
                 let mut mgr = docs.write();
+                let scratch = std::sync::Arc::clone(mgr.scratch_backend());
                 let doc = mgr
                     .get_document_mut(&doc_id)
                     .ok_or_else(|| format!("Document not found: {doc_id}"))?;
-                doc.clear_layer(&layer_id, record_history)
-                    .map_err(|e| e.to_string())?;
-                serde_json::to_value(doc.snapshot_meta()).map_err(|e| e.to_string())?
+                doc.resize_canvas(
+                    new_dims,
+                    offset_x,
+                    offset_y,
+                    scale_content,
+                    &bg_hex,
+                    record_history,
+                    Some(scratch.as_ref()),
+                )
+                .map_err(|e| e.to_string())?;
+                let _ = mgr.enforce_memory_budget();
+                snap_json(mgr.get_document(&doc_id).ok_or("doc vanished")?)?
             };
             app.handle.send_command(EngineCommand::SyncActiveDocument);
             Ok(result)
         }
+        "native_engine_set_canvas_texture" => {
+            let canvas_texture: Option<ink_engine::document::types::CanvasTextureConfig> =
+                typed_arg(&args, "canvasTexture")?;
+            let record_history = bool_arg(&args, "recordHistory", true);
+            doc_mutation(app, &args, false, move |doc| {
+                doc.set_canvas_texture_with_before(None, canvas_texture, record_history);
+                snap_json(doc)
+            })
+        }
 
-        // ---- canvas ----
+        // ================= canvas =================
         "native_engine_clear_canvas" => {
             app.handle.send_command(EngineCommand::ClearCanvas);
             Ok(json!(null))
         }
-        "native_engine_set_background_color" => {
-            let doc_id = doc_id_of(app, &args);
-            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
-            let hex = str_arg(&args, "hex").ok_or("hex required")?;
-            let record_history = bool_arg(&args, "recordHistory", true);
-            app.handle.barrier_flush_active_stroke(true);
-            let result = {
-                let docs = app.handle.documents();
-                let mut mgr = docs.write();
-                let doc = mgr
-                    .get_document_mut(&doc_id)
-                    .ok_or_else(|| format!("Document not found: {doc_id}"))?;
-                // Collab probe/finish is native-only → skipped on Web (TASK-208 stub).
-                doc.set_background_color(&layer_id, &hex, record_history)
-                    .map_err(|e| e.to_string())?;
-                serde_json::to_value(doc.snapshot_meta()).map_err(|e| e.to_string())?
-            };
-            app.handle.send_command(EngineCommand::SyncActiveDocument);
-            Ok(result)
-        }
 
-        // ---- brush / cursor / config (EngineCommand typed payloads) ----
+        // ================= brush / cursor / config =================
         "native_engine_set_brush" => {
             let params: ink_engine::types::BrushParams =
-                serde_json::from_value(args.get("params").cloned().unwrap_or(Value::Null))
-                    .map_err(|e| format!("set_brush params: {e}"))?;
+                typed_arg(&args, "params")?.ok_or("params required")?;
             app.handle.send_command(EngineCommand::SetBrushParams(params));
             Ok(json!(null))
         }
         "native_engine_set_full_brush" => {
             let cfg: Box<ink_engine::brush::NativeBrushConfig> =
-                serde_json::from_value(args.get("config").cloned().unwrap_or(Value::Null))
-                    .map_err(|e| format!("set_full_brush config: {e}"))?;
+                typed_arg(&args, "config")?.ok_or("config required")?;
             app.handle.send_command(EngineCommand::SetFullBrushConfig(cfg));
             Ok(json!(null))
         }
-        "native_engine_set_cursor" | "native_engine_set_cursor_shape" => {
-            // Cursor config commands carry Web-relevant fields; phase B wires the exact
-            // payload — phase A accepts and ignores so the UI never hard-fails.
+        "native_engine_set_cursor" => {
+            let cfg: ink_engine::types::CursorConfig =
+                typed_arg(&args, "config")?.ok_or("config required")?;
+            app.handle.send_command(EngineCommand::SetCursorConfig(cfg));
+            Ok(json!(null))
+        }
+        "native_engine_set_cursor_shape" => {
+            let shape: Option<Box<ink_engine::types::CursorShape>> = typed_arg(&args, "shape")?;
+            app.handle.send_command(EngineCommand::SetCursorShape(shape));
+            Ok(json!(null))
+        }
+        "native_engine_set_pressure_curve" => {
+            let curve: ink_engine::stroke::GlobalPressureCurve =
+                typed_arg(&args, "curve")?.ok_or("curve required")?;
+            app.handle.send_command(EngineCommand::SetGlobalPressureCurve(curve));
+            Ok(json!(null))
+        }
+        "native_engine_set_display_config" => {
+            let cfg: ink_engine::compositor::CompositorDisplayConfig =
+                typed_arg(&args, "config")?.ok_or("config required")?;
+            app.handle.send_command(EngineCommand::SetDisplayConfig(cfg));
+            Ok(json!(null))
+        }
+        "native_engine_set_policy" => {
+            let policy: ink_engine::types::InteractionPolicy =
+                typed_arg(&args, "policy")?.ok_or("policy required")?;
+            app.handle.send_command(EngineCommand::SetInteractionPolicy(policy));
+            Ok(json!(null))
+        }
+        "native_engine_set_symmetry_ruler" => {
+            let ruler: Option<ink_engine::stroke::SymmetryRulerConfig> =
+                typed_arg(&args, "ruler")?;
+            app.handle.send_command(EngineCommand::SetSymmetryRuler(ruler));
+            Ok(json!(null))
+        }
+        "native_engine_set_stabilizer_mode" => {
+            // Struct variant { mode, pull_string_radius_px } — only fire when the UI sent both.
+            if let Some(mode) = typed_arg::<ink_engine::stroke::StabilizerMode>(&args, "mode")? {
+                let radius = f32_arg(&args, "pullStringRadiusPx", 0.0);
+                app.handle.send_command(EngineCommand::SetStabilizerMode {
+                    mode,
+                    pull_string_radius_px: radius,
+                });
+            }
+            Ok(json!(null))
+        }
+        "native_engine_clean_dirty_brush" => {
+            let preset = str_arg(&args, "presetId");
+            app.handle.send_command(EngineCommand::CleanDirtyBrush(preset));
             Ok(json!(null))
         }
 
-        // ---- misc engine commands ----
-        "native_engine_sync_active_document" => {
+        // ================= misc engine commands =================
+        "native_engine_sync_active_document" | "native_engine_sync_document" => {
             app.handle.send_command(EngineCommand::SyncActiveDocument);
             Ok(json!(null))
         }
@@ -236,62 +627,102 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
             app.handle.send_command(EngineCommand::FlushGpuPool);
             Ok(json!(null))
         }
-        "native_engine_sync_document" => {
-            app.handle.send_command(EngineCommand::SyncActiveDocument);
+        "native_engine_set_memory_budget" => {
+            if let Some(bytes) =
+                u64_arg(&args, "vramBudgetBytes").or_else(|| u64_arg(&args, "bytes"))
+            {
+                app.handle.send_command(EngineCommand::SetVramBudget(bytes));
+            }
+            Ok(json!(null))
+        }
+        "native_engine_request_repaint" => {
+            app.handle.send_command(EngineCommand::RequestRepaint);
+            Ok(json!(null))
+        }
+        "native_engine_notify_surface_invalidated" => {
+            app.handle.send_command(EngineCommand::NotifySurfaceInvalidated);
+            Ok(json!(null))
+        }
+        "native_engine_invalidate_document" => {
+            if let Some(doc_id) = str_arg(&args, "docId") {
+                app.handle.send_command(EngineCommand::InvalidateDocument(doc_id));
+            }
             Ok(json!(null))
         }
 
-        _ => Err(format!(
-            "ink-wasm: command '{cmd}' not wired yet (TASK-208 phase A scope)"
-        )),
+        // ============ offscreen previews + Storage/IO + native-only =============
+        // Safe no-op stubs (preview images have no Web delivery channel in TASK-208;
+        // full OPFS persistence lands in TASK-209). Null mirrors native Ok(None).
+        "native_engine_render_brush_preview"
+        | "native_engine_render_scratchpad_preview"
+        | "native_engine_save_ink"
+        | "native_engine_save_ink_incremental"
+        | "native_engine_save_ink_with_dialog"
+        | "native_engine_open_file"
+        | "native_engine_open_file_bytes"
+        | "native_engine_export_image"
+        | "native_engine_export_image_to_path"
+        | "native_engine_recovery_checkpoint"
+        | "native_engine_recovery_restore"
+        | "native_engine_import_image_layer"
+        | "native_engine_read_layer_rgba"
+        | "native_engine_read_layer_mask_rgba"
+        | "native_engine_capture_timelapse_frame"
+        | "native_engine_ingest_dirty_rect"
+        | "native_engine_purge_memory"
+        | "native_engine_retry_gpu"
+        | "native_engine_get_memory_stats"
+        | "native_engine_upload_brush_texture"
+        | "native_engine_register_tone_texture"
+        | "native_engine_has_tone_texture"
+        | "native_engine_render_navigator_preview"
+        | "native_engine_render_tone_swatch"
+        | "native_engine_set_stylus_only"
+        | "native_engine_set_rulers"
+        | "native_engine_reset_history"
+        | "native_engine_push_history_meta"
+        | "native_engine_selective_undo"
+        | "native_engine_selective_redo"
+        | "native_engine_set_collab_points_enabled" => Ok(stub_default(cmd)),
+
+        _ => Err(format!("ink-wasm: command '{cmd}' not wired (TASK-208 scope)")),
     }
 }
 
-/// Parse a JS sample array (camelCase, same shape as the bridge's
-/// `NativeWebviewPenSample`/`NativeWebviewTouchSample`) into engine samples.
-pub fn parse_pen_samples(samples: &Value) -> Result<Vec<NativeInputSample>, String> {
-    let arr = samples.as_array().ok_or("samples must be an array")?;
-    let mut out = Vec::with_capacity(arr.len());
-    for s in arr {
-        out.push(NativeInputSample {
-            phys_x: f32_arg(s, "physX", 0.0),
-            phys_y: f32_arg(s, "physY", 0.0),
-            pressure: f32_arg(s, "pressure", 0.5),
-            tilt_x: f32_arg(s, "tiltX", 0.0),
-            tilt_y: f32_arg(s, "tiltY", 0.0),
-            twist: f32_arg(s, "twist", 0.0),
-            timestamp_ms: s
-                .get("timestampMs")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0),
-            buttons: if s.get("phase").and_then(Value::as_u64) == Some(1) { 1 } else { 0 },
-            phase: s.get("phase").and_then(Value::as_u64).unwrap_or(2) as u8,
-            backend: 3, // WebView pointer (mouse/pen) — same ring/backend the TASK-207 spike proved
-        });
+/// Safe no-op defaults for stubbed commands (keeps the React UI from seeing
+/// unexpected rejections; shapes chosen to match the native success paths).
+fn stub_default(cmd: &str) -> Value {
+    match cmd {
+        "native_engine_has_tone_texture" => json!(false),
+        "native_engine_set_collab_points_enabled" => json!(false),
+        _ => json!(null),
     }
-    Ok(out)
 }
 
-pub fn parse_touch_samples(samples: &Value) -> Result<Vec<NativeInputSample>, String> {
-    let arr = samples.as_array().ok_or("samples must be an array")?;
-    let mut out = Vec::with_capacity(arr.len());
-    for s in arr {
-        out.push(NativeInputSample {
-            phys_x: f32_arg(s, "physX", 0.0),
-            phys_y: f32_arg(s, "physY", 0.0),
-            pressure: f32_arg(s, "pressure", 0.5),
-            tilt_x: 0.0,
-            tilt_y: 0.0,
-            twist: 0.0,
-            timestamp_ms: s
-                .get("timestampMs")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0),
-            buttons: 1,
-            phase: s.get("phase").and_then(Value::as_u64).unwrap_or(2) as u8,
-            // WebView finger touch → winink ring, backend 4 (mirrors the native bridge).
-            backend: 4,
-        });
-    }
-    Ok(out)
+/// barrier-flush → mutate → sync, mirroring native_docs::undo/redo.
+fn history_mutation(app: &mut WasmApp, args: &Value, redo: bool) -> Result<Value, String> {
+    let doc_id = doc_id_of(app, args);
+    app.handle.barrier_flush_active_stroke(true);
+    let result = {
+        let docs = app.handle.documents();
+        let mut mgr = docs.write();
+        let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+        let doc = mgr
+            .get_document_mut(&doc_id)
+            .ok_or_else(|| format!("Document not found: {doc_id}"))?;
+        let _change = if redo {
+            doc.redo_with_scratch(Some(scratch.as_ref()))
+        } else {
+            doc.undo_with_scratch(Some(scratch.as_ref()))
+        };
+        // Simplified result — the TS client adapts to NativeHistoryMutationResult;
+        // history events carry the full snapshot anyway.
+        json!({
+            "ok": true,
+            "doc": snap_json(doc)?,
+            "history": serde_json::to_value(doc.history.snapshot()).map_err(|e| e.to_string())?,
+        })
+    };
+    app.handle.send_command(EngineCommand::SyncActiveDocument);
+    Ok(result)
 }

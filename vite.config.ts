@@ -7,6 +7,23 @@ import { fileURLToPath } from "node:url";
 
 const host = process.env.TAURI_DEV_HOST;
 
+// TASK-208: Web target mode (`INK_WEB_TARGET=1 vite` / `build:web`). The Tauri
+// build (default) is untouched; web builds alias every `@tauri-apps/*` import to
+// a no-op shim so the React app boots in a plain browser without
+// `window.__TAURI_INTERNALS__`. Engine commands route through engineTransport.
+const webTarget = process.env.INK_WEB_TARGET === "1";
+const shimDir = "./src/web/shims";
+const tauriShimAliases: Array<{ find: string; replacement: string }> = [
+  { find: "@tauri-apps/api/core", replacement: fileURLToPath(new URL(`${shimDir}/tauriApiCore.ts`, import.meta.url)) },
+  { find: "@tauri-apps/api/event", replacement: fileURLToPath(new URL(`${shimDir}/tauriApiEvent.ts`, import.meta.url)) },
+  { find: "@tauri-apps/api/window", replacement: fileURLToPath(new URL(`${shimDir}/tauriApiWindow.ts`, import.meta.url)) },
+  { find: "@tauri-apps/api/webview", replacement: fileURLToPath(new URL(`${shimDir}/tauriApiWebview.ts`, import.meta.url)) },
+  { find: "@tauri-apps/api/app", replacement: fileURLToPath(new URL(`${shimDir}/tauriApiApp.ts`, import.meta.url)) },
+  { find: "@tauri-apps/plugin-process", replacement: fileURLToPath(new URL(`${shimDir}/tauriPluginProcess.ts`, import.meta.url)) },
+  { find: "@tauri-apps/plugin-updater", replacement: fileURLToPath(new URL(`${shimDir}/tauriPluginUpdater.ts`, import.meta.url)) },
+  { find: "@tauri-apps/plugin-opener", replacement: fileURLToPath(new URL(`${shimDir}/tauriPluginOpener.ts`, import.meta.url)) },
+];
+
 // Prevent WebView2's disk cache from serving stale/corrupted 304 Not Modified entries
 // for dev HTML or source modules (e.g. after a hard process kill during `tauri dev`).
 function noCacheDevAssets(): Plugin {
@@ -43,6 +60,9 @@ function noCacheDevAssets(): Plugin {
 // https://vite.dev/config/
 export default defineConfig(() => ({
   plugins: [noCacheDevAssets(), react(), tailwindcss()],
+  resolve: {
+    alias: webTarget ? tauriShimAliases : [],
+  },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

@@ -11,7 +11,10 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "test": "vitest run",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "build:wasm:web": "wasm-pack build crates/ink-wasm --target web --release && rm -rf src/wasm-pkg && cp -r crates/ink-wasm/pkg src/wasm-pkg",
+    "dev:web": "npm run build:wasm:web && INK_WEB_TARGET=1 vite",
+    "build:web": "npm run build:wasm:web && INK_WEB_TARGET=1 vite build"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",
