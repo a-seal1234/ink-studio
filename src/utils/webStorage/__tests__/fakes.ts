@@ -147,7 +147,7 @@ export class FakeOpfsFile implements OpfsFileHandleLike {
     if (!this.parent) {
       throw domErr('InvalidStateError', 'file has no parent directory');
     }
-    await this.parent.remove(this.name);
+    await this.parent.removeEntry(this.name);
   }
 }
 
@@ -160,7 +160,7 @@ export class FakeOpfsDir implements OpfsDirHandleLike {
     this.name = name;
   }
 
-  async getDirectory(
+  async getDirectoryHandle(
     name: string,
     options?: { create?: boolean }
   ): Promise<OpfsDirHandleLike> {
@@ -189,7 +189,7 @@ export class FakeOpfsDir implements OpfsDirHandleLike {
     return file;
   }
 
-  async remove(name: string): Promise<void> {
+  async removeEntry(name: string): Promise<void> {
     if (!this.children.has(name)) {
       throw domErr('NotFoundError', `not found: ${name}`);
     }

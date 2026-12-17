@@ -63,14 +63,35 @@ export interface OpfsFileHandleLike {
 
 export interface OpfsDirHandleLike {
   kind: string;
-  getDirectory(
+  getDirectoryHandle(
     name: string,
     options?: { create?: boolean }
   ): Promise<OpfsDirHandleLike>;
   getFileHandle(name: string, options?: { create?: boolean }): Promise<OpfsFileHandleLike>;
-  remove(name: string, options?: { recursive?: boolean }): Promise<void>;
+  removeEntry(name: string, options?: { recursive?: boolean }): Promise<void>;
   entries(): AsyncIterableIterator<[string, OpfsDirHandleLike | OpfsFileHandleLike]>;
 }
+
+// ── Compile-time API drift guard (TASK-210) ──────────────────────────────────
+// The TASK-209 OPFS bug — opfsCore calling `getDirectory`/`remove` while the
+// real FileSystemDirectoryHandle exposes `getDirectoryHandle`/`removeEntry` —
+// slipped past fake-based unit tests because nothing verified these structural
+// interfaces against the actual DOM lib types. This type-only assertion makes
+// tsc fail the build if any member opfsCore relies on is absent from the real
+// handle type, catching directory-handle API drift at compile time.
+//
+// Scope note: FileSystemSyncAccessHandle and FileSystemFileHandle's
+// createSyncAccessHandle are Dedicated Worker-only (per spec) and live in
+// lib.webworker, which this DOM-only tsconfig does not include. OpfsSyncHandleLike
+// (read/write with {at}, getSize, truncate, flush, close) and OpfsFileHandleLike
+// (getFile, createSyncAccessHandle, remove) were therefore verified by audit
+// against the Web Worker lib types rather than by a compile-time assertion here.
+type RequireTrue<T extends true> = T;
+export type _OpfsDirHandleDriftGuard = RequireTrue<
+  {
+    [K in keyof OpfsDirHandleLike]: K extends keyof FileSystemDirectoryHandle ? true : false;
+  }[keyof OpfsDirHandleLike]
+>;
 
 export interface LockManagerLike {
   request<T>(
@@ -127,13 +148,13 @@ export class OpfsDocumentStore {
 
   private async docsDir(): Promise<OpfsDirHandleLike> {
     const root = await this.root();
-    const namespace = await root.getDirectory(OPFS_NAMESPACE_DIR, { create: true });
-    return namespace.getDirectory(OPFS_DOCS_DIR, { create: true });
+    const namespace = await root.getDirectoryHandle(OPFS_NAMESPACE_DIR, { create: true });
+    return namespace.getDirectoryHandle(OPFS_DOCS_DIR, { create: true });
   }
 
   private async docDir(docId: string, create: boolean): Promise<OpfsDirHandleLike> {
     const docs = await this.docsDir();
-    return docs.getDirectory(sanitizeStorageKey(docId), { create });
+    return docs.getDirectoryHandle(sanitizeStorageKey(docId), { create });
   }
 
   /** Resolve a relative path to a file handle, creating parent dirs as needed. */
@@ -149,7 +170,7 @@ export class OpfsDocumentStore {
     const segments = safeRel.split('/');
     let current = dir;
     for (let i = 0; i < segments.length - 1; i++) {
-      current = await current.getDirectory(segments[i], { create: true });
+      current = await current.getDirectoryHandle(segments[i], { create: true });
     }
     return current.getFileHandle(segments[segments.length - 1], { create });
   }
@@ -426,7 +447,7 @@ export class OpfsDocumentStore {
     const docs = await this.docsDir();
     let dir: OpfsDirHandleLike;
     try {
-      dir = await docs.getDirectory(sanitizeStorageKey(docId), { create: false });
+      dir = await docs.getDirectoryHandle(sanitizeStorageKey(docId), { create: false });
     } catch (err) {
       if (isNotFoundError(err)) return out;
       throw err;
@@ -443,7 +464,7 @@ export class OpfsDocumentStore {
     for await (const [name, handle] of dir.entries()) {
       const path = prefix ? `${prefix}/${name}` : name;
       if (handle.kind === 'directory') {
-        const sub = await dir.getDirectory(name, { create: false });
+        const sub = await dir.getDirectoryHandle(name, { create: false });
         await this.walkDir(sub, path, out);
       } else {
         out.push(path);
@@ -564,7 +585,7 @@ export class OpfsDocumentStore {
       }
       for (const name of doomed) {
         try {
-          await dir.remove(name);
+          await dir.removeEntry(name);
         } catch {
           // best effort — stale manifests are harmless
         }
@@ -601,7 +622,7 @@ export class OpfsDocumentStore {
       }
       for (const name of doomed) {
         try {
-          await dir.remove(name);
+          await dir.removeEntry(name);
         } catch {
           // best effort — stale snapshots are harmless
         }
@@ -619,9 +640,9 @@ export class OpfsDocumentStore {
     await this.closeDoc(docId);
     const docs = await this.docsDir();
     try {
-      const dir = await docs.getDirectory(sanitizeStorageKey(docId), { create: false });
+      const dir = await docs.getDirectoryHandle(sanitizeStorageKey(docId), { create: false });
       await this.removeDirRecursive(dir);
-      await docs.remove(sanitizeStorageKey(docId));
+      await docs.removeEntry(sanitizeStorageKey(docId));
     } catch (err) {
       if (isNotFoundError(err)) return;
       throw err;
@@ -631,11 +652,11 @@ export class OpfsDocumentStore {
   private async removeDirRecursive(dir: OpfsDirHandleLike): Promise<void> {
     for await (const [name, handle] of dir.entries()) {
       if (handle.kind === 'directory') {
-        const sub = await dir.getDirectory(name, { create: false });
+        const sub = await dir.getDirectoryHandle(name, { create: false });
         await this.removeDirRecursive(sub);
-        await dir.remove(name);
+        await dir.removeEntry(name);
       } else {
-        await dir.remove(name);
+        await dir.removeEntry(name);
       }
     }
   }

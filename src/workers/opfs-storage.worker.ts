@@ -30,6 +30,14 @@ interface WorkerScopeLike {
   postMessage(message: OpfsRpcResponse, transfer?: Transferable[]): void;
 }
 
+// Worker-scope navigator shape. NOTE: `storage.getDirectory()` really returns a
+// FileSystemDirectoryHandle (Web Worker lib); it is narrowed to OpfsDirHandleLike
+// here so the OpfsDocumentStore deps boundary typechecks under this DOM-only
+// tsconfig (lib.dom's FileSystemFileHandle lacks the worker-only
+// createSyncAccessHandle, which would otherwise break a direct structural check).
+// opfsCore's exported _OpfsDirHandleDriftGuard asserts OpfsDirHandleLike still
+// matches the real FileSystemDirectoryHandle at compile time, so OPFS API drift
+// (the TASK-209 getDirectory/getDirectoryHandle bug) fails the build, not runtime.
 interface NavigatorStorageLike {
   storage?: {
     getDirectory?: () => Promise<OpfsDirHandleLike>;
