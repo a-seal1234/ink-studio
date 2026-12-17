@@ -75,9 +75,13 @@ Languages: English, Japanese, Spanish.
 
 ## Building from source
 
-Starting with 2.0, the canvas and brushes are a native engine written in Rust on top of `wgpu` (DirectX 12), and it lives in [`crates/ink-engine`](./crates/ink-engine). The interface is React + TypeScript running in Tauri v2.
+Starting with 2.0, the canvas and brushes are a native engine written in Rust on top of `wgpu`, and it lives in [`crates/ink-engine`](./crates/ink-engine). The interface is React + TypeScript. It runs three ways: as a desktop/Android app through Tauri v2, and as a pure web app (WebGPU + WebAssembly) through Vite.
 
-You'll need Windows 10/11, [Node.js 22+](https://nodejs.org/), [Rust stable](https://www.rust-lang.org/tools/install) and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
+You'll need [Node.js 22+](https://nodejs.org/) and [Rust stable](https://www.rust-lang.org/tools/install) for everything below.
+
+### Desktop (Windows)
+
+Requires Windows 10/11 and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
 
 ```powershell
 npm install
@@ -85,11 +89,49 @@ npm run tauri dev      # run in dev mode
 npm run tauri build    # build the installer
 ```
 
-Tests:
+### Android
 
-```powershell
-npm test
-cargo test --workspace
+Requires the [Tauri Android prerequisites](https://v2.tauri.app/start/prerequisites/#android) (Android SDK, JDK, and the Rust `aarch64-linux-android` target).
+
+```bash
+npm install
+npm run tauri android dev     # run on a connected device/emulator
+npm run tauri android build   # build the APK/AAB
+```
+
+### Web (Vite + WebGPU/WASM)
+
+The web target aliases the Tauri APIs to no-op shims and runs the real engine in the browser via WebAssembly. It needs `wasm-pack` (`cargo install wasm-pack`, or the [prebuilt installer](https://rustwasm.github.io/wasm-pack/installer/)).
+
+```bash
+npm install
+npm run dev:web          # dev server on http://localhost:1420
+npm run dev:web:https    # HTTPS — needed for WebGPU on devices over LAN/Tailscale
+npm run build:web        # production build → dist/
+```
+
+`dev:web:https` uses a self-signed cert in `~/.local/share/inkstudio-web-tls` (never committed). WebGPU requires a secure context, so use the HTTPS variant when testing on a tablet/phone over the network.
+
+> **Note:** the web build drops the built-in 3D Studio reference models (`public/models/studio3d/*.glb`) — two of them exceed Cloudflare Pages' 25 MiB per-file limit. The core app never loads them; web 3D Studio still accepts user-uploaded `.glb`/`.gltf`/`.obj`. Desktop/Android keep the full set.
+
+### Deploy to Cloudflare Pages
+
+Cloudflare Pages gives you free HTTPS (a secure context, so WebGPU works out of the box) and honors a `public/_headers` file for cache/security rules.
+
+1. Push this repo to GitHub.
+2. Create a Cloudflare Pages project from the repo with:
+   - **Build command:** `bash scripts/build-cloudflare.sh`
+   - **Build output directory:** `dist`
+   - **Environment variables:** none required — `INK_WEB_BASE` defaults to `/`; set it only for sub-path hosting.
+3. Deploy. The build script installs the Rust/wasm-pack toolchain (the Pages container ships Node but not Rust), compiles the WASM engine, and runs `vite build`.
+
+The first build compiles `ink-engine` to WebAssembly in release mode and takes several minutes. `public/_headers` ships with sane cache/hardening defaults; the Cross-Origin-Opener/Embedder-Policy headers that `SharedArrayBuffer` needs are included but commented out until the engine moves to a worker (TASK-209).
+
+### Tests
+
+```bash
+npm test                 # vitest
+cargo test --workspace   # rust
 ```
 
 ## License

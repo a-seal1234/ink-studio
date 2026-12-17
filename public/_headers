@@ -1,0 +1,36 @@
+# Cloudflare Pages headers — Ink Studio Web (WebGPU + WASM painting app)
+# Syntax: https://developers.cloudflare.com/pages/configuration/headers/
+# Lines starting with # are comments.
+
+# Hashed build assets (JS / CSS / .wasm): content-hashed filenames, so cache
+# them immutably for a year. This includes assets/ink_wasm_bg-*.wasm.
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+# Entry documents must revalidate so a new deploy takes effect immediately.
+/index.html
+  Cache-Control: public, max-age=0, must-revalidate
+
+/splash.html
+  Cache-Control: public, max-age=0, must-revalidate
+
+# Baseline hardening for every response.
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+
+# --- SharedArrayBuffer / cross-origin isolation (INTENTIONALLY DISABLED) ---
+# The engine runs single-threaded on the main thread today, so SharedArrayBuffer
+# is not used and COOP/COEP are NOT required. WebGPU works fine without them
+# (Cloudflare Pages already serves over real HTTPS = a secure context).
+#
+# When the engine moves to an OffscreenCanvas Worker that uses SharedArrayBuffer
+# (TASK-209), the page must become crossOriginIsolated. To enable it, add these
+# two headers to the /* block above:
+#
+#   Cross-Origin-Opener-Policy: same-origin
+#   Cross-Origin-Embedder-Policy: require-corp
+#
+# Note: require-corp means every cross-origin subresource must send CORP or be
+# loaded with crossorigin= — audit external assets (fonts, the optional external
+# 3D-model CDN) before flipping it on.

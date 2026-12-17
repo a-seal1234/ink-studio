@@ -14,6 +14,10 @@ const host = process.env.TAURI_DEV_HOST;
 // a no-op shim so the React app boots in a plain browser without
 // `window.__TAURI_INTERNALS__`. Engine commands route through engineTransport.
 const webTarget = process.env.INK_WEB_TARGET === "1";
+// Deploy base path. Cloudflare Pages (and any root-hosted deploy) serves from
+// "/", which is the default. Set INK_WEB_BASE for sub-path hosting, e.g.
+// INK_WEB_BASE=/inkstudio/ for a project-page-style prefix.
+const webBase = process.env.INK_WEB_BASE ?? "/";
 const shimDir = "./src/web/shims";
 const tauriShimAliases: Array<{ find: string; replacement: string }> = [
   { find: "@tauri-apps/api/core", replacement: fileURLToPath(new URL(`${shimDir}/tauriApiCore.ts`, import.meta.url)) },
@@ -59,9 +63,36 @@ function noCacheDevAssets(): Plugin {
   };
 }
 
+// Cloudflare Pages rejects any individual file over 25 MiB. The built-in Asaro
+// 3D Studio reference models (public/models/studio3d/*.glb) include two heads at
+// ~27-29 MiB that would fail the Pages upload. They are on-demand meshes for a
+// secondary feature — the core drawing app never loads them — so the WEB build
+// drops the whole built-in model set. Desktop/Android keep public/ untouched, and
+// web 3D Studio still accepts user-uploaded .glb/.gltf/.obj. To serve the built-ins
+// on web, host them on an external origin (R2/CDN) and point the model base URL
+// there, or compress them under 25 MiB.
+function excludeBuiltin3DModelsFromWeb(): Plugin {
+  return {
+    name: "ink-studio-exclude-builtin-3d-models-web",
+    apply: "build",
+    closeBundle() {
+      if (!webTarget) return;
+      const dir = fileURLToPath(new URL("./dist/models/studio3d", import.meta.url));
+      try {
+        for (const f of fs.readdirSync(dir)) {
+          if (f.endsWith(".glb")) fs.unlinkSync(`${dir}/${f}`);
+        }
+      } catch {
+        // directory absent (models not bundled) — nothing to exclude
+      }
+    },
+  };
+}
+
 // https://vite.dev/config/
 export default defineConfig(() => ({
-  plugins: [noCacheDevAssets(), react(), tailwindcss()],
+  base: webBase,
+  plugins: [noCacheDevAssets(), excludeBuiltin3DModelsFromWeb(), react(), tailwindcss()],
   resolve: {
     alias: webTarget ? tauriShimAliases : [],
   },
