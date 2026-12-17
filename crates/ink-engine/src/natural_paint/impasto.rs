@@ -279,7 +279,6 @@ pub struct CommittedNaturalPaintBatch {
 /// FRESH staging buffers, so consecutive commits never contend.
 #[cfg(target_arch = "wasm32")]
 struct AsyncCommitChunk {
-    sub_idx: wgpu::SubmissionIndex,
     color_read_bytes: u64,
     height_read_bytes: u64,
     coords: Vec<TileCoord>,
@@ -3542,7 +3541,7 @@ impl NaturalPaintTilePools {
             }
         }
 
-        let sub_idx = queue.submit(Some(encoder.finish()));
+        queue.submit(Some(encoder.finish()));
 
         // Kick off async mapping immediately (TASK-207 pattern): the callbacks flip flags
         // and record results; polling in `drain_one_np_commit` never consumes them.
@@ -3574,7 +3573,6 @@ impl NaturalPaintTilePools {
         };
 
         AsyncCommitChunk {
-            sub_idx,
             color_read_bytes,
             height_read_bytes,
             coords,
