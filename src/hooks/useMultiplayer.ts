@@ -2177,29 +2177,15 @@ export function useMultiplayer({
     streamTilesPaced,
   ]);
 
-  // SMART CLIPBOARD INVITATION DETECTION
-  useEffect(() => {
-    const checkClipboardForInvite = async () => {
-      if (isConnected || connectionStatus === 'reconnecting') return;
-
-      try {
-        if (!navigator.clipboard || !navigator.clipboard.readText) return;
-        const text = await navigator.clipboard.readText();
-        if (!text || text === lastProcessedClipboardUrlRef.current) return;
-
-        const parsed = parseCollabTarget(text);
-        if (parsed) {
-          lastProcessedClipboardUrlRef.current = text;
-          setClipboardInvite(parsed);
-        }
-      } catch {
-        // Clipboard read permission might be denied or window not focused
-      }
-    };
-
-    window.addEventListener('focus', checkClipboardForInvite);
-    return () => window.removeEventListener('focus', checkClipboardForInvite);
-  }, [isConnected, connectionStatus]);
+  // TASK-213: Removed the focus-triggered "smart clipboard invitation detection".
+  // It called `navigator.clipboard.readText()` on every window 'focus' event with no
+  // user gesture, which triggers unsolicited clipboard-permission prompts on desktop
+  // and is restricted/blocked entirely on Android/mobile. Invite detection now relies
+  // on the URL query-parameter path below (`setWebLandingInvite`), which needs no
+  // clipboard access. If clipboard-based invite detection is ever re-added, gate it
+  // behind an explicit user gesture (a button) or a native 'paste' event — never a
+  // focus / mount / polling / keydown listener. (Regression test: multiplayerReconnectAndRoles.test.tsx
+  // "does NOT read the clipboard on window focus" — verified to fail if a focus read is re-added.)
 
   // Check URL query parameters on initial page load (for Web Browser joins)
   useEffect(() => {

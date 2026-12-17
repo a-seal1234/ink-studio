@@ -534,3 +534,79 @@ describe('useMultiplayer Auto-Reconnect, Seq Catch-Up & Moderation', () => {
     expect(ws1.sent.length).toBe(sentBefore);
   });
 });
+
+describe('useMultiplayer clipboard invite detection (TASK-213)', () => {
+  let root: Root | null = null;
+  let container: any;
+  const origWs = (globalThis as any).WebSocket;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    MockWebSocket.instances = [];
+    MockWebSocket.nextFail = false;
+    (globalThis as any).WebSocket = MockWebSocket;
+    installDomShim();
+    container = (globalThis as any).document.createElement('div');
+    multiplayerService.disconnect();
+  });
+
+  afterEach(() => {
+    if (root) {
+      act(() => {
+        root!.unmount();
+      });
+      root = null;
+    }
+    multiplayerService.disconnect();
+    (globalThis as any).WebSocket = origWs;
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('does NOT read the clipboard on window focus (no unsolicited permission prompt)', async () => {
+    const readTextSpy = vi.fn(async () => 'https://ink.studio/?room=Test&token=abc123');
+    // Stub navigator so a focus/mount/polling clipboard read WOULD call readText.
+    // The fix removed the focus-triggered `clipboard.readText()`; if it (or any
+    // unsolicited read) is ever re-added, `readTextSpy` gets called and this fails.
+    vi.stubGlobal('navigator', {
+      clipboard: { readText: readTextSpy, writeText: vi.fn(async () => {}) },
+      userAgent: 'Mozilla/5.0 (vitest TASK-213)',
+      appVersion: '5.0 (vitest)',
+      platform: 'Linux',
+      language: 'en-US',
+      languages: ['en-US'],
+      hardwareConcurrency: 4,
+      maxTouchPoints: 0,
+      onLine: true,
+      vendor: '',
+      cookieEnabled: false,
+    });
+
+    let api!: ReturnType<typeof useMultiplayer>;
+    function Harness() {
+      api = useMultiplayer({
+        dimensions: { width: 512, height: 512 },
+        colorMode: 'color',
+        layers: [makeLayer({ id: 'l1' })],
+        showToast: () => {},
+      });
+      return null;
+    }
+
+    root = createRoot(container);
+    act(() => {
+      root!.render(React.createElement(Harness));
+    });
+
+    // Fire focus several times — with the fix there is no clipboard read at all.
+    await act(async () => {
+      for (let i = 0; i < 3; i++) {
+        (globalThis as any).window.dispatchEvent(new Event('focus'));
+      }
+    });
+
+    expect(readTextSpy).not.toHaveBeenCalled();
+    // No invite is auto-populated from the clipboard anymore.
+    expect(api.clipboardInvite).toBeNull();
+  });
+});
