@@ -44,6 +44,12 @@ export interface OpfsSyncHandleLike {
 export interface OpfsFileLike {
   arrayBuffer(): Promise<ArrayBuffer>;
   size?: number;
+  /**
+   * Blob-style range slice (real `File`/`Blob` have it). Lets degraded range
+   * reads materialize ONLY the requested byte range instead of the whole file
+   * — critical for large `source.pdf` reads while another tab holds the lock.
+   */
+  slice(start: number, end: number): { arrayBuffer(): Promise<ArrayBuffer> };
 }
 
 export interface OpfsFileHandleLike {
@@ -342,12 +348,22 @@ export class OpfsDocumentStore {
         return null;
       }
     }
-    // Degraded path: lock held elsewhere → async whole-file read + slice.
-    const all = await this.readFile(docId, relPath);
-    if (!all) return null;
-    const start = Math.min(offset, all.byteLength);
-    const end = Math.min(offset + length, all.byteLength);
-    return all.subarray(start, end).slice();
+    // Degraded path: lock held elsewhere → async range read via File.slice, so
+    // a large source.pdf is never materialized whole in RAM just for a range.
+    // (Blob.slice clamps start/end to the file size, matching the sync path.)
+    try {
+      const dir = await this.docDir(docId, false);
+      const fh = await this.fileHandle(dir, relPath, false);
+      const file = await fh.getFile();
+      const size = file.size ?? 0;
+      const start = Math.min(offset, size);
+      const end = Math.min(offset + length, size);
+      if (end <= start) return new Uint8Array(0);
+      return new Uint8Array(await file.slice(start, end).arrayBuffer());
+    } catch (err) {
+      if (isNotFoundError(err)) return null;
+      throw err;
+    }
   }
 
   /** Append bytes at EOF; returns the new file size. `flush` defaults to true. */

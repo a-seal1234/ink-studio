@@ -102,6 +102,9 @@ export class FakeOpfsFile implements OpfsFileHandleLike {
   data: Uint8Array;
   openSyncCount = 0;
   parent: FakeOpfsDir | null = null;
+  /** Read-path observability: whole-file vs range materializations. */
+  wholeArrayBufferReads = 0;
+  rangeReads: Array<{ start: number; end: number }> = [];
 
   constructor(name: string, data?: Uint8Array) {
     this.name = name;
@@ -109,10 +112,21 @@ export class FakeOpfsFile implements OpfsFileHandleLike {
   }
 
   async getFile(): Promise<OpfsFileLike> {
-    const data = this.data;
+    const file = this;
     return {
-      size: data.byteLength,
-      arrayBuffer: async () => data.slice().buffer as ArrayBuffer,
+      get size(): number {
+        return file.data.byteLength;
+      },
+      arrayBuffer: async () => {
+        file.wholeArrayBufferReads += 1;
+        return file.data.slice().buffer as ArrayBuffer;
+      },
+      slice: (start: number, end: number) => ({
+        arrayBuffer: async () => {
+          file.rangeReads.push({ start, end });
+          return file.data.slice(start, end).buffer as ArrayBuffer;
+        },
+      }),
     };
   }
 

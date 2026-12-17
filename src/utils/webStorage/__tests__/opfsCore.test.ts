@@ -13,7 +13,7 @@ import {
   WebStorageLockConflictError,
   manifestFileName,
 } from '../types';
-import { FakeLockManager, FakeOpfsDir } from './fakes';
+import { FakeLockManager, FakeOpfsDir, FakeOpfsFile } from './fakes';
 
 function makeClock(): () => number {
   let t = 1_700_000_000_000;
@@ -31,6 +31,24 @@ function makeStore(
     now: makeClock(),
   };
   return { store: new OpfsDocumentStore(deps), root: fakeRoot };
+}
+
+/** Navigate the fake OPFS tree to a file handle (for read-path observability). */
+function fakeFileAt(root: FakeOpfsDir, ...segments: string[]): FakeOpfsFile {
+  let current: FakeOpfsDir | FakeOpfsFile = root;
+  for (const segment of segments) {
+    const child: FakeOpfsDir | FakeOpfsFile | undefined = (current as FakeOpfsDir).children.get(
+      segment
+    );
+    if (!child) {
+      throw new Error(`fake tree missing segment "${segment}" in ${segments.join('/')}`);
+    }
+    current = child;
+  }
+  if (!(current instanceof FakeOpfsFile)) {
+    throw new Error(`fake tree node is not a file: ${segments.join('/')}`);
+  }
+  return current;
 }
 
 function patternBytes(size: number): Uint8Array {
@@ -119,6 +137,39 @@ describe('opfsCore — PDF byte-range reads', () => {
     await tabA.store.writeFile('doc-1', 'marker.bin', new Uint8Array([9]));
     const slice = await tabB.store.readRange('doc-1', OPFS_PDF_FILE, 100, 50);
     expect(Array.from(slice!)).toEqual(Array.from(pdf.subarray(100, 150)));
+  });
+
+  it('degraded range read materializes ONLY the requested range (File.slice path)', async () => {
+    const locks = new FakeLockManager();
+    const root = new FakeOpfsDir('opfs-root');
+    const tabA = makeStore(locks, root);
+    const tabB = makeStore(locks, root);
+    const pdf = patternBytes(2 * 1024 * 1024);
+    await tabA.store.writeFile('doc-1', OPFS_PDF_FILE, pdf);
+    // Tab A holds the write lock → tab B takes the degraded async path.
+    await tabA.store.writeFile('doc-1', 'marker.bin', new Uint8Array([9]));
+
+    const file = fakeFileAt(root, 'inkstudio', 'docs', 'doc-1', 'source.pdf');
+    file.wholeArrayBufferReads = 0;
+    file.rangeReads.length = 0;
+
+    const slice = await tabB.store.readRange('doc-1', OPFS_PDF_FILE, 1_000_000, 500);
+    expect(slice!.byteLength).toBe(500);
+    expect(Array.from(slice!)).toEqual(Array.from(pdf.subarray(1_000_000, 1_000_500)));
+
+    // The decisive assertions: the 2 MB file was NEVER materialized whole —
+    // only the 500-byte range hit RAM (Blob/File.slice semantics).
+    expect(file.wholeArrayBufferReads).toBe(0);
+    expect(file.rangeReads).toEqual([{ start: 1_000_000, end: 1_000_500 }]);
+
+    // Range past EOF clamps like Blob.slice (and still range-only).
+    const tail = await tabB.store.readRange('doc-1', OPFS_PDF_FILE, pdf.byteLength - 10, 1000);
+    expect(tail!.byteLength).toBe(10);
+    expect(file.rangeReads[file.rangeReads.length - 1]).toEqual({
+      start: pdf.byteLength - 10,
+      end: pdf.byteLength,
+    });
+    expect(file.wholeArrayBufferReads).toBe(0);
   });
 });
 
