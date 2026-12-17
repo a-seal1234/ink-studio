@@ -122,13 +122,13 @@ export function WebEngineStatusBanner() {
   if (status.kind === 'webgpu') {
     return (
       <div
-        className="absolute inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+        className="absolute inset-0 z-50 flex overflow-y-auto bg-black/55 p-4"
         style={{ touchAction: 'pan-y' }}
       >
         <div
           role="alert"
           data-testid="webgpu-unsupported"
-          className="w-full max-w-md rounded-2xl border border-white/10 bg-[#16181d] p-6 text-center shadow-2xl"
+          className="m-auto w-full max-w-md shrink-0 rounded-2xl border border-white/10 bg-[#16181d] p-6 text-center shadow-2xl"
         >
           <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-full bg-amber-500/15 text-amber-400">
             <MonitorX size={24} aria-hidden="true" />
