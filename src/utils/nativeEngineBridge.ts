@@ -1076,8 +1076,15 @@ function setCachedNativeActive(active: boolean) {
  */
 export async function initNativeEngineBridge(): Promise<boolean> {
   // TASK-208 web mode: the canvas mount owns engine startup; wait for its state.
-  if (isWebEngineMode() && isWebEngineEnabled()) {
-    const ready = await webEngineReadyState();
+  // The mount kicks off startWebEngine() in a LATER effect, so isWebEngineEnabled()
+  // can still be false when this runs first (useNativeEngineViewport's effect is
+  // declared before useWasmCanvasMount's). Falling through to the "not Tauri =>
+  // inactive" latch below then wedges nativeActive off for the whole session —
+  // strokes and camera transforms never route to the engine, so drawing and
+  // zoom/rotate/pan silently do nothing on web while the engine renders fine.
+  // Wait for the engine to come up instead of latching false.
+  if (isWebEngineMode()) {
+    const ready = await waitForWebEngineReady();
     setCachedNativeActive(ready);
     if (ready) installEngineCrashWatcher();
     return ready;
