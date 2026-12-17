@@ -7,6 +7,22 @@ import { notifySplashAppReady, reportSplashProgress } from "./utils/splashBridge
 import { ensureLanguageLoaded, getResolvedLanguage, t } from "./i18n";
 import "./index.css";
 
+// TASK-209: web build — request persistent OPFS storage at initialization so
+// document bytes survive browser eviction. Lazy dynamic import keeps the
+// storage stack (and its worker) out of the startup critical path; Tauri
+// desktop/Android runtime is excluded (native std::fs paths stay intact) and
+// any failure here must never block app startup.
+if (
+  typeof window !== "undefined" &&
+  !(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
+) {
+  void import("./utils/webStorage")
+    .then((m) => m.webDocumentStorage.init())
+    .catch(() => {
+      // Storage init is best-effort — the app must boot regardless.
+    });
+}
+
 interface Props {
   children: ReactNode;
 }
