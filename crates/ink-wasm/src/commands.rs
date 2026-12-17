@@ -229,14 +229,10 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
             Ok(json!(null))
         }
         "native_engine_set_camera" => {
-            let cam = CameraState {
-                pan_x: f32_arg(&args, "panX", 0.0),
-                pan_y: f32_arg(&args, "panY", 0.0),
-                zoom: f32_arg(&args, "zoom", 1.0),
-                rotation: f32_arg(&args, "rotation", 0.0),
-                flip_x: bool_arg(&args, "flipX", false),
-                flip_y: bool_arg(&args, "flipY", false),
-            };
+            // Mirror the Tauri command shape (`native_engine_set_camera(camera: CameraState)`):
+            // the bridge sends the camera NESTED under `camera` (camelCase CameraState).
+            let cam = typed_arg::<CameraState>(&args, "camera")?
+                .ok_or("camera required")?;
             app.handle.send_command(EngineCommand::SetCamera(cam));
             Ok(json!(null))
         }

@@ -82,13 +82,17 @@ export function useWasmCanvasMount(
         if (!ready) return;
         // TASK-207 lesson: the present shader maps doc center → pan; without this
         // the document renders into the top-left quadrant only.
+        // Nested `camera` shape — matches the Tauri command + bridge convention
+        // (commands.rs `native_engine_set_camera` reads the nested CameraState).
         void webInvoke('native_engine_set_camera', {
-          panX: canvas.width / 2,
-          panY: canvas.height / 2,
-          zoom: 1,
-          rotation: 0,
-          flipX: false,
-          flipY: false,
+          camera: {
+            panX: canvas.width / 2,
+            panY: canvas.height / 2,
+            zoom: 1,
+            rotation: 0,
+            flipX: false,
+            flipY: false,
+          },
         });
         applyViewport();
         void webInvoke('native_engine_set_visible', { visible: true });
