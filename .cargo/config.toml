@@ -2,5 +2,9 @@
 # opt-level=3 because `spawn_wasm` inlines the huge `EngineCore::new` / `GpuRenderer::new_wasm`
 # bodies (EngineCore ~126 KB, GpuRenderer ~38 KB return values). Native engines run on 8 MB
 # stacks; match that here so deep init/recovery call chains have the same headroom.
+# TASK-212 (wasm simd128): enable 128-bit SIMD for the wasm32 build — vectorizes
+# brush/tile/color hot loops on mobile CPUs. Requires a SIMD-capable browser
+# (Chrome 91+, Firefox 89+, Safari/iOS 16.4+); all current targets (Pad 8 Android
+# Chrome, desktop Chrome/Firefox, iOS 16.4+) qualify.
 [target.wasm32-unknown-unknown]
-rustflags = ["-C", "link-arg=-zstack-size=8388608"]
+rustflags = ["-C", "link-arg=-zstack-size=8388608", "-C", "target-feature=+simd128"]
