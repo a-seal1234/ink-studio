@@ -2649,6 +2649,7 @@ export function App() {
       collabRoomOverlayProps={collabRoomOverlayProps}
       handleTriggerOpenFile={docLifecycle.handleTriggerOpenFile}
       handleSelectWelcomeDocument={docLifecycle.handleSelectWelcomeDocument}
+      handleOpenSavedDocument={docLifecycle.handleOpenSavedDocument}
       handleCreateNewCanvas={docLifecycle.handleCreateNewCanvas}
       showToast={showToast}
       canvasProps={canvasProps}

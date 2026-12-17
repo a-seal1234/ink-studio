@@ -26,6 +26,11 @@ import {
 import { DeleteDocumentModal } from './DeleteDocumentModal';
 import { COMMUNITY_LINKS } from './SocialIcons';
 import { GITHUB_ISSUES_URL, openExternalUrl } from '../utils/externalLinks';
+// TASK-210 — web OPFS catalog: list/open/rename/delete saved documents, quota
+// warning, and INKB backup export/import straight from the live web app.
+import { webDocumentStorage } from '../utils/webStorage/webDocumentStorage';
+import { isWebEngineMode } from '../utils/engineTransport';
+import type { WebCatalogEntry, StorageEstimateInfo } from '../utils/webStorage/types';
 
 export interface WelcomeQuickPreset {
   id: string;
@@ -106,6 +111,8 @@ interface WelcomeScreenProps {
   onCreateQuickCanvas?: (options: NewCanvasOptions) => void;
   onOpenFile: () => void;
   onSelectRecentDocument?: (doc: RecentDocument) => void;
+  /** TASK-210 — open a stored OPFS document by id (web catalog). */
+  onOpenSavedDocument?: (docId: string, title: string) => void;
   showToast: (msg: string) => void;
   themePreset?: ThemePreset;
 }
@@ -167,6 +174,7 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
   onCreateQuickCanvas,
   onOpenFile,
   onSelectRecentDocument,
+  onOpenSavedDocument,
   showToast,
 }) => {
   const { lang, t, td } = useI18n();
@@ -179,6 +187,10 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [deleteTargetDoc, setDeleteTargetDoc] = useState<RecentDocument | null>(null);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState<boolean>(false);
+  // TASK-210 — web OPFS catalog state (saved documents + storage quota).
+  const isWebCatalog = isWebEngineMode();
+  const [savedDocs, setSavedDocs] = useState<WebCatalogEntry[]>([]);
+  const [quotaInfo, setQuotaInfo] = useState<StorageEstimateInfo | null>(null);
   const [greetingIndex] = useState<number>(() =>
     Math.floor(Math.random() * GREETING_VARIANTS.length)
   );
@@ -248,6 +260,116 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
     showToast(
       result.success ? t('Deleted "{title}"', { title: doc.title }) : t('Removed from list')
     );
+  };
+
+  // TASK-210 — load the OPFS catalog + storage-quota estimate on web.
+  useEffect(() => {
+    if (!isWebEngineMode()) return;
+    let isMounted = true;
+    const load = async () => {
+      try {
+        const [docs, est] = await Promise.all([
+          webDocumentStorage.listDocuments(),
+          webDocumentStorage.getEstimate(),
+        ]);
+        if (!isMounted) return;
+        setSavedDocs(docs);
+        setQuotaInfo(est);
+      } catch {
+        // catalog is best-effort; ignore load errors
+      }
+    };
+    void load();
+    return () => {
+      isMounted = false;
+    };
+  }, []);
+
+  const reloadSavedDocs = async () => {
+    try {
+      const [docs, est] = await Promise.all([
+        webDocumentStorage.listDocuments(),
+        webDocumentStorage.getEstimate(),
+      ]);
+      setSavedDocs(docs);
+      setQuotaInfo(est);
+    } catch {
+      // best effort
+    }
+  };
+
+  const handleOpenSaved = (doc: WebCatalogEntry) => {
+    if (onOpenSavedDocument) {
+      onOpenSavedDocument(doc.docId, doc.title);
+    } else {
+      showToast(t('Opening saved documents is not available here'));
+    }
+  };
+
+  const handleRenameSaved = async (doc: WebCatalogEntry) => {
+    const next = window.prompt(t('Rename document'), doc.title);
+    if (next === null) return;
+    const trimmed = next.trim();
+    if (!trimmed || trimmed === doc.title) return;
+    try {
+      await webDocumentStorage.renameDocument(doc.docId, trimmed);
+      await reloadSavedDocs();
+      showToast(t('Renamed "{title}"', { title: trimmed }));
+    } catch {
+      showToast(t('Rename failed — the document may be open in another tab'));
+    }
+  };
+
+  const handleDeleteSaved = async (doc: WebCatalogEntry) => {
+    if (!window.confirm(t('Delete "{title}"? This cannot be undone.', { title: doc.title }))) {
+      return;
+    }
+    try {
+      await webDocumentStorage.deleteDocument(doc.docId);
+      await reloadSavedDocs();
+      showToast(t('Deleted "{title}"', { title: doc.title }));
+    } catch {
+      showToast(t('Delete failed'));
+    }
+  };
+
+  const handleExportBackup = async (doc: WebCatalogEntry) => {
+    try {
+      const bytes = await webDocumentStorage.exportBundle(doc.docId);
+      const blob = new Blob([bytes as unknown as BlobPart], {
+        type: 'application/octet-stream',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${doc.title || doc.docId}.inkb`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast(t('Exported backup "{title}"', { title: doc.title }));
+    } catch {
+      showToast(t('Backup export failed'));
+    }
+  };
+
+  const handleImportBackupClick = () => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = '.inkb,application/octet-stream';
+    input.onchange = () => {
+      const file = input.files?.[0];
+      if (!file) return;
+      void (async () => {
+        try {
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          const docId = await webDocumentStorage.importBundle(bytes);
+          await reloadSavedDocs();
+          showToast(t('Imported backup "{title}"', { title: docId }));
+        } catch {
+          showToast(t('Backup import failed — the file may be corrupt'));
+        }
+      })();
+    };
+    input.click();
   };
 
   const cleanQuery = searchQuery.trim().toLowerCase();
@@ -643,6 +765,99 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
             </div>
           )}
         </section>
+
+        {/* TASK-210 — 4. Saved Documents (web OPFS catalog) */}
+        {isWebCatalog && (
+          <section
+            aria-label={t('Saved Documents')}
+            data-testid="welcome-saved-docs"
+            className="space-y-2.5"
+          >
+            <div className="flex items-center justify-between border-b border-ui-subtle pb-1.5">
+              <h2 className="text-[10.5px] font-medium uppercase tracking-[0.08em] text-ui-muted">
+                {t('Saved Documents')}
+              </h2>
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] font-ui-mono tabular-nums text-ui-muted">
+                  {savedDocs.length === 1
+                    ? t('{n} file', { n: savedDocs.length })
+                    : t('{n} files', { n: savedDocs.length })}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleImportBackupClick}
+                  className="h-[var(--ui-control-height)] px-2.5 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[11px] text-ui-primary transition-colors cursor-pointer"
+                >
+                  {t('Import Backup')}
+                </button>
+              </div>
+            </div>
+
+            {quotaInfo?.warn && (
+              <div
+                role="alert"
+                data-testid="welcome-quota-warning"
+                className="rounded-ui-sm border border-ui-subtle bg-ui-panel/90 px-3 py-2 text-[11px] text-ui-primary"
+              >
+                {t('Storage is {pct}% full — consider exporting a backup.', {
+                  pct: Math.round((quotaInfo.usage / (quotaInfo.quota || 1)) * 100),
+                })}
+              </div>
+            )}
+
+            {savedDocs.length === 0 ? (
+              <p className="text-[11px] text-ui-muted px-1">
+                {t('No saved documents yet — create or open one and it will be kept here.')}
+              </p>
+            ) : (
+              <ul className="space-y-1.5">
+                {savedDocs.map((doc) => (
+                  <li
+                    key={doc.docId}
+                    className="flex items-center gap-1.5 rounded-ui-sm border border-ui-subtle bg-ui-panel/90 px-2.5 py-1.5"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleOpenSaved(doc)}
+                      className="flex-1 min-w-0 text-left cursor-pointer"
+                    >
+                      <span className="block truncate text-[12px] font-medium text-ui-primary">
+                        {doc.title}
+                      </span>
+                      <span className="block text-[10px] font-ui-mono text-ui-muted">
+                        {new Date(doc.updatedAt).toLocaleDateString()}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleRenameSaved(doc)}
+                      aria-label={t('Rename')}
+                      className="h-7 px-2 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-primary transition-colors cursor-pointer"
+                    >
+                      {t('Rename')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleExportBackup(doc)}
+                      aria-label={t('Export Backup')}
+                      className="h-7 px-2 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-primary transition-colors cursor-pointer"
+                    >
+                      {t('Backup')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteSaved(doc)}
+                      aria-label={t('Delete')}
+                      className="h-7 px-2 rounded-ui-sm bg-ui-control hover:bg-ui-control-hover border border-ui-subtle text-[10px] text-ui-primary transition-colors cursor-pointer"
+                    >
+                      {t('Delete')}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        )}
 
         {/* Quiet Atelier Community Footer */}
         <footer

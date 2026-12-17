@@ -814,4 +814,34 @@ export const ES_WORKSPACE: TranslationDictionary = {
   'Show/Hide History Panel': 'Mostrar/ocultar panel de historial',
   'Show/Hide Quick Access Panel': 'Mostrar/ocultar panel de acceso rápido',
   'Show/Hide Auto Action Panel': 'Mostrar/ocultar panel de acciones automáticas',
+  // --- TASK-210: web OPFS catalog / lock-conflict / save-deferred / quota / backup ---
+  'Saved Documents': 'Documentos guardados',
+  'Import Backup': 'Importar copia',
+  'Storage is {pct}% full — consider exporting a backup.':
+    'El almacenamiento está al {pct}% — considera exportar una copia.',
+  'No saved documents yet — create or open one and it will be kept here.':
+    'Aún no hay documentos guardados — crea o abre uno y se guardará aquí.',
+  'Rename document': 'Renombrar documento',
+  'Renamed "{title}"': '"{title}" renombrado',
+  'Rename failed — the document may be open in another tab':
+    'Error al renombrar — el documento puede estar abierto en otra pestaña',
+  'Delete "{title}"? This cannot be undone.': '¿Eliminar "{title}"? Esto no se puede deshacer.',
+  'Exported backup "{title}"': 'Copia exportada "{title}"',
+  'Backup export failed': 'Error al exportar la copia',
+  'Imported backup "{title}"': 'Copia importada "{title}"',
+  'Backup import failed — the file may be corrupt':
+    'Error al importar la copia — el archivo puede estar dañado',
+  'Opening saved documents is not available here':
+    'Abrir documentos guardados no está disponible aquí',
+  'This document is open in another tab — changes saved locally when possible':
+    'Este documento está abierto en otra pestaña — los cambios se guardan localmente cuando sea posible',
+  'This document is open in another tab — rename not saved':
+    'Este documento está abierto en otra pestaña — no se guardó el renombrado',
+  'Save deferred — the raster could not be serialized. Your changes are kept in the recovery log; please retry.':
+    'Guardado aplazado — no se pudo serializar el ráster. Tus cambios se conservan en el registro de recuperación; inténtalo de nuevo.',
+  'This saved document has no raster snapshot to open':
+    'Este documento guardado no tiene una instantánea ráster para abrir',
+  // 'Rename' + 'Delete' live in common.ts (Cambiar nombre / Eliminar) — not
+  // redefined here to avoid cross-domain value conflicts.
+  'Backup': 'Copia de seguridad',
 };

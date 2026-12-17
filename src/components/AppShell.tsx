@@ -533,6 +533,8 @@ export interface AppShellProps {
   // Welcome props
   handleTriggerOpenFile: () => void;
   handleSelectWelcomeDocument: (doc: RecentDocument) => void;
+  /** TASK-210 — open a stored OPFS document from the web catalog. */
+  handleOpenSavedDocument?: (docId: string, title: string) => void;
   handleCreateNewCanvas?: (options: NewCanvasOptions) => void;
   showToast: (msg: string) => void;
   // Canvas & Drawing props
@@ -645,6 +647,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     collabRoomOverlayProps,
     handleTriggerOpenFile,
     handleSelectWelcomeDocument,
+    handleOpenSavedDocument,
     handleCreateNewCanvas,
     showToast,
     canvasProps,
@@ -1310,6 +1313,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
               onCreateQuickCanvas={handleCreateNewCanvas}
               onOpenFile={handleTriggerOpenFile}
               onSelectRecentDocument={handleSelectWelcomeDocument}
+              onOpenSavedDocument={handleOpenSavedDocument}
               showToast={showToast}
               themePreset={themePreset}
             />

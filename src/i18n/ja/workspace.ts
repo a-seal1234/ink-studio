@@ -813,4 +813,33 @@ export const JA_WORKSPACE: TranslationDictionary = {
   'Show/Hide History Panel': 'ヒストリーパレットの表示/非表示',
   'Show/Hide Quick Access Panel': 'クイックアクセスパレットの表示/非表示',
   'Show/Hide Auto Action Panel': 'オートアクションパレットの表示/非表示',
+  // --- TASK-210: web OPFS catalog / lock-conflict / save-deferred / quota / backup ---
+  'Saved Documents': '保存済みドキュメント',
+  'Import Backup': 'バックアップをインポート',
+  'Storage is {pct}% full — consider exporting a backup.':
+    'ストレージが{pct}%使用されています — バックアップのエクスポートを検討してください。',
+  'No saved documents yet — create or open one and it will be kept here.':
+    '保存済みドキュメントはまだありません — 作成または開くと、ここに保存されます。',
+  'Rename document': 'ドキュメントの名前を変更',
+  'Renamed "{title}"': '"{title}" の名前を変更しました',
+  'Rename failed — the document may be open in another tab':
+    '名前変更に失敗しました — ドキュメントが別のタブで開かれているかもしれません',
+  'Delete "{title}"? This cannot be undone.': '"{title}" を削除しますか？ この操作は取り消せません。',
+  'Exported backup "{title}"': 'バックアップをエクスポートしました "{title}"',
+  'Backup export failed': 'バックアップのエクスポートに失敗しました',
+  'Imported backup "{title}"': 'バックアップをインポートしました "{title}"',
+  'Backup import failed — the file may be corrupt':
+    'バックアップのインポートに失敗しました — ファイルが破損しているかもしれません',
+  'Opening saved documents is not available here': 'ここでは保存済みドキュメントを開けませんでした',
+  'This document is open in another tab — changes saved locally when possible':
+    'このドキュメントは別のタブで開かれています — 変更は可能なかぎりローカルに保存されます',
+  'This document is open in another tab — rename not saved':
+    'このドキュメントは別のタブで開かれています — 名前変更は保存されませんでした',
+  'Save deferred — the raster could not be serialized. Your changes are kept in the recovery log; please retry.':
+    '保存を延期しました — ラスターをシリアル化できませんでした。変更は復旧ログに保持されています。再試行してください。',
+  'This saved document has no raster snapshot to open':
+    'この保存済みドキュメントには開くラスターのスナップショットがありません',
+  // 'Rename' + 'Delete' live in common.ts (名前を変更 / 削除) — not redefined
+  // here to avoid cross-domain value conflicts.
+  'Backup': 'バックアップ',
 };

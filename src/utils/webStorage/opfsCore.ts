@@ -576,13 +576,17 @@ export class OpfsDocumentStore {
 
   /**
    * TASK-210 — delete superseded `.ink` snapshot files (everything except
-   * `keepFile`). When `keepFile` is null this checkpoint carried no raster, so
-   * ALL snapshots are dropped (the pointer no longer references any).
+   * `keepFile`). GUARD: when `keepFile` is null this checkpoint carried no
+   * raster, so we must NOT delete the existing snapshots — destroying the last
+   * good raster would be data loss. Skip deletion entirely; the next snapshot
+   * checkpoint's compaction reclaims them. (Current callers also skip the
+   * checkpoint when the raster serialize fails, but this guards future ones.)
    */
   private async deleteSupersededSnapshots(
     docId: string,
     keepFile: string | null
   ): Promise<void> {
+    if (keepFile === null) return;
     try {
       const dir = await this.docDir(docId, false);
       const doomed: string[] = [];

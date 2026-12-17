@@ -47,6 +47,7 @@ import { recoveryService, CrashedSessionInfo } from '../services/recoveryService
 // + web-engine detection, so the live web app can create/open/save/rename/close
 // documents through webDocumentStorage instead of the native disk/dialog paths.
 import { webDocumentStorage, WebStorageLockConflictError } from '../utils/webStorage/webDocumentStorage';
+import { WAL_ENTRY_LAYER_MUTATION, WAL_ENTRY_VECTOR_STROKE } from '../utils/webStorage/walFormat';
 import { webSerializeInk } from '../utils/wasmEngineClient';
 import { isWebEngineMode } from '../utils/engineTransport';
 import { multiplayerService } from '../services/multiplayerService';
@@ -121,6 +122,45 @@ import {
 } from '../utils/nativeEngineBridge';
 import { t } from '../i18n';
 import { guardCollabEdit } from '../utils/collabEditGuard';
+
+// TASK-210 — replay uncheckpointed WAL frames (already inflated by
+// recoveryService.loadSessionData) on top of the committed manifest layers.
+// Vector-stroke entries append strokes to their layer; layer-mutation entries
+// replace the layer structure. Pure + synchronous (payloads arrive inflated).
+function replayWebWalEntries(
+  baseLayers: Array<Record<string, unknown>>,
+  walEntries: Array<{ entry_type: number; payload: number[] | Uint8Array }>
+): { layers: Array<Record<string, unknown>>; activeLayerId: string } {
+  let layers = baseLayers;
+  let activeLayerId = '';
+  const decoder = new TextDecoder();
+  for (const entry of walEntries) {
+    let data: Record<string, unknown>;
+    try {
+      const bytes = Array.isArray(entry.payload)
+        ? new Uint8Array(entry.payload)
+        : entry.payload;
+      data = JSON.parse(decoder.decode(bytes)) as Record<string, unknown>;
+    } catch {
+      continue; // corrupted entry → skip, keep replaying the rest
+    }
+    if (entry.entry_type === WAL_ENTRY_LAYER_MUTATION) {
+      if (Array.isArray(data.layers)) layers = data.layers as Array<Record<string, unknown>>;
+      if (typeof data.activeLayerId === 'string') activeLayerId = data.activeLayerId;
+    } else if (entry.entry_type === WAL_ENTRY_VECTOR_STROKE) {
+      const layerId = typeof data.layerId === 'string' ? data.layerId : '';
+      const strokes = Array.isArray(data.strokes) ? data.strokes : [];
+      const layer = layers.find((l) => l.id === layerId);
+      if (layer) {
+        const existing = Array.isArray(layer.vectorStrokes)
+          ? (layer.vectorStrokes as unknown[])
+          : [];
+        layer.vectorStrokes = [...existing, ...strokes];
+      }
+    }
+  }
+  return { layers, activeLayerId };
+}
 
 function hasMeaningfulLayerEdit(prev: LayerItem[], next: LayerItem[]): boolean {
   if (prev === next) return false;
@@ -1464,6 +1504,99 @@ export function useDocumentLifecycle({
   const handleRestoreCrashedSession = useCallback(
     async (session: CrashedSessionInfo) => {
       try {
+        // TASK-210 — web branch: replay the committed manifest + uncheckpointed
+        // WAL from OPFS and hydrate the engine from the `.ink` raster snapshot
+        // when the checkpoint captured one. recoveryService.loadSessionData
+        // inflates the WAL payloads; no Tauri stub on this path.
+        if (isWebEngineMode()) {
+          const replay = await recoveryService.loadSessionData(session.session_id);
+          const manifest = JSON.parse(replay.manifest_json) as Record<string, any>;
+          const baseLayers = Array.isArray(manifest.layers) ? manifest.layers : [];
+          const { layers: replayedLayers, activeLayerId } = replayWebWalEntries(
+            baseLayers,
+            replay.wal_entries
+          );
+          const restoredLayers = replayedLayers as unknown as LayerItem[];
+          const restoredName =
+            (typeof manifest.documentName === 'string' ? manifest.documentName : 'Untitled')
+              .replace(/\*+$/, '')
+              .trim() || 'Untitled';
+          const restoredDims: CanvasDimensions = {
+            width: typeof manifest.width === 'number' ? manifest.width : 1920,
+            height: typeof manifest.height === 'number' ? manifest.height : 1080,
+            dpi: typeof manifest.dpi === 'number' ? manifest.dpi : 300,
+          };
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const restoredColorMode: any =
+            typeof manifest.colorMode === 'string' ? manifest.colorMode : 'rgb';
+          // Engine hydration: full raster fidelity from the `.ink` snapshot when
+          // present; otherwise the React-side (replayed) layers seed the engine.
+          const stored = await webDocumentStorage.loadDocument(session.session_id);
+          if (stored?.inkBytes) {
+            await openNativeDocumentBytes(
+              session.session_id,
+              `${session.session_id}.ink`,
+              stored.inkBytes
+            );
+          } else {
+            loadDocument(
+              {
+                name: restoredName,
+                dimensions: restoredDims,
+                colorMode: restoredColorMode,
+                layers: restoredLayers,
+              },
+              session.session_id,
+              true
+            );
+          }
+          const resolvedActiveLayerId =
+            activeLayerId ||
+            ((restoredLayers.find((l) => (l as { type?: string }).type === 'raster')?.id as string) ||
+              (restoredLayers[0]?.id as string) ||
+              '');
+          const restoredWorkTimeMs =
+            typeof manifest.workTimeMs === 'number' ? manifest.workTimeMs : 0;
+          artworkTimeTracker.initDocument(session.session_id, restoredWorkTimeMs);
+          const restoredDoc: DocumentTab = {
+            id: session.session_id,
+            name: restoredName,
+            isDirty: true,
+            dimensions: restoredDims,
+            colorMode: restoredColorMode,
+            layers: restoredLayers,
+            activeLayerId: resolvedActiveLayerId,
+            perspectiveRuler: (manifest.perspectiveRuler as any) ?? null,
+            straightRuler: (manifest.straightRuler as any) ?? null,
+            animation: (manifest.animationTimeline as any) ?? undefined,
+            workTimeMs: restoredWorkTimeMs,
+          };
+          documentStoreActions.commitDocumentState({
+            documents: (prev) => [
+              restoredDoc,
+              ...prev.filter((d) => d.id !== session.session_id),
+            ],
+            activeDocumentId: session.session_id,
+            dimensions: restoredDims,
+            colorMode: restoredColorMode,
+            documentName: restoredName,
+            activeLayerId: resolvedActiveLayerId,
+            savedFileInfo: null,
+            perspectiveRuler: (manifest.perspectiveRuler as any) ?? null,
+            straightRuler: (manifest.straightRuler as any) ?? null,
+            animationTimeline: (manifest.animationTimeline as any) ?? null,
+          });
+          uiStoreActions.setAppView('workspace');
+          needsAdaptiveFitRef.current = true;
+          pendingFitDimsRef.current = restoredDims;
+          resetZoomAndCenter(restoredDims);
+          uiStoreActions.setRecoveryModal(false);
+          uiStoreActions.setCrashedSessions((prev) =>
+            prev.filter((s) => s.session_id !== session.session_id)
+          );
+          showToast(t('Restored "{name}"', { name: restoredName }));
+          return;
+        }
         // Phase 6 Zero-Copy Rust Recovery: replays INKG v1 snapshot + TD v1 WAL directly in Rust!
         const restoredMeta = await nativeRecoveryRestore(
           session.session_id,
@@ -2512,6 +2645,40 @@ export function useDocumentLifecycle({
     [handleProcessFile, handleSelectDocument, promptOpenFile, showToast]
   );
 
+  // TASK-210 — open a stored OPFS document from the web catalog: read its
+  // `.ink` raster snapshot and route it through the standard file-open flow
+  // (handleProcessFile → openNativeDocumentBytes → open_ink_bytes on web).
+  const handleOpenSavedDocument = useCallback(
+    async (docId: string, title: string) => {
+      // TASK-210 — if this document is already open in a tab, switch to it
+      // instead of re-opening: handleProcessFile mints a NEW docId for an
+      // already-open id, which would create a duplicate catalog entry on save.
+      if (useDocumentStore.getState().documents.some((d) => d.id === docId)) {
+        handleSelectDocument(docId);
+        return;
+      }
+      try {
+        const stored = await webDocumentStorage.loadDocument(docId);
+        if (!stored?.inkBytes) {
+          showToast(t('This saved document has no raster snapshot to open'));
+          return;
+        }
+        const file = new File([stored.inkBytes as unknown as BlobPart], `${docId}.ink`, {
+          type: 'application/octet-stream',
+        });
+        await handleProcessFile(file, { docId });
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        void uiStoreActions.alertDialog({
+          title: t('Could Not Open File'),
+          message: t('Could not open "{name}".', { name: title || docId }),
+          detail: msg,
+        });
+      }
+    },
+    [handleProcessFile, handleSelectDocument, showToast]
+  );
+
   const handleOpenFilePaths = useCallback(
     (paths: readonly string[]): Promise<void> => {
       const validPaths = paths.filter(
@@ -2600,6 +2767,7 @@ export function useDocumentLifecycle({
     handleSaveIncremental,
     handleExportImage,
     handleSelectWelcomeDocument,
+    handleOpenSavedDocument,
   };
 }
 

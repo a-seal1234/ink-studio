@@ -345,6 +345,23 @@ describe('opfsCore — TASK-210 .ink snapshot atomicity', () => {
     expect(pointer!.seq).toBe(1);
     expect(pointer!.snapshot).toBe(snapshotFileName(1));
   });
+
+  it('a metadata-only checkpoint (no snapshot) preserves the existing snapshot', async () => {
+    const { store } = makeStore(new FakeLockManager());
+    await store.checkpoint('doc-snap', {
+      manifestBytes: new Uint8Array([1]),
+      snapshotBytes: snapBytes(1),
+    });
+    // A future metadata-only checkpoint must NOT destroy the last good raster
+    // (the keepFile===null guard skips snapshot deletion).
+    await store.checkpoint('doc-snap', {
+      manifestBytes: new Uint8Array([2]),
+      truncateWal: true,
+    });
+    const pointer = await store.readPointer('doc-snap');
+    expect(pointer!.snapshot ?? null).toBeNull(); // metadata-only pointer carries no snapshot
+    expect((await store.listFiles('doc-snap')).includes(snapshotFileName(1))).toBe(true);
+  });
 });
 
 describe('opfsCore — delete', () => {
