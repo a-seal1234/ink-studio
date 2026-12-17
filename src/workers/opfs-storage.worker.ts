@@ -130,13 +130,18 @@ async function handleRequest(
       return { result: await store.listFiles(docId) };
     case 'readPointer':
       return { result: await store.readPointer(docId) };
-    case 'checkpoint':
+    case 'checkpoint': {
+      // TASK-210 — optional `.ink` raster snapshot rides the same checkpoint.
+      const snapshotBytes = p.snapshotBytes as Uint8Array | undefined;
       return {
         result: await store.checkpoint(docId, {
           manifestBytes: p.manifestBytes as Uint8Array,
+          snapshotBytes:
+            snapshotBytes && snapshotBytes.byteLength > 0 ? snapshotBytes : null,
           truncateWal: p.truncateWal === true,
         }),
       };
+    }
     case 'deleteDoc':
       await store.deleteDoc(docId);
       return {};

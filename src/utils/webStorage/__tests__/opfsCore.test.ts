@@ -12,6 +12,7 @@ import {
   OPFS_WAL_FILE,
   WebStorageLockConflictError,
   manifestFileName,
+  snapshotFileName,
 } from '../types';
 import { FakeLockManager, FakeOpfsDir, FakeOpfsFile } from './fakes';
 
@@ -267,6 +268,82 @@ describe('opfsCore — atomic checkpoints (pointer swap)', () => {
     expect(pointer!.manifest).toBe(manifestFileName(1));
     const manifest = await store.readFile('doc-1', pointer!.manifest);
     expect(JSON.parse(new TextDecoder().decode(manifest!))).toEqual({ v: 'good' });
+  });
+});
+
+describe('opfsCore — TASK-210 .ink snapshot atomicity', () => {
+  // Distinct bytes per generation so a stale snapshot is distinguishable.
+  const snapBytes = (seed: number): Uint8Array => {
+    const b = patternBytes(64);
+    b[0] = seed;
+    return b;
+  };
+  const docDirOf = (root: FakeOpfsDir, docId: string): FakeOpfsDir =>
+    (((root.children.get('inkstudio') as FakeOpfsDir).children.get('docs') as FakeOpfsDir)
+      .children.get(docId) as FakeOpfsDir);
+
+  it('checkpoint with a snapshot writes the file and CURRENT references it', async () => {
+    const { store, root } = makeStore(new FakeLockManager());
+    const r = await store.checkpoint('doc-snap', {
+      manifestBytes: new TextEncoder().encode(JSON.stringify({ v: 1 })),
+      snapshotBytes: snapBytes(1),
+      truncateWal: true,
+    });
+    expect(r.seq).toBe(1);
+    expect(r.snapshotFile).toBe(snapshotFileName(1));
+    const pointer = await store.readPointer('doc-snap');
+    expect(pointer!.snapshot).toBe(snapshotFileName(1));
+    expect(await store.readFile('doc-snap', snapshotFileName(1))).toEqual(snapBytes(1));
+    expect(docDirOf(root, 'doc-snap').children.has(snapshotFileName(1))).toBe(true);
+  });
+
+  it('compaction deletes superseded snapshots after the pointer swap', async () => {
+    const { store } = makeStore(new FakeLockManager());
+    await store.checkpoint('doc-snap', { manifestBytes: new Uint8Array([1]), snapshotBytes: snapBytes(1) });
+    await store.checkpoint('doc-snap', { manifestBytes: new Uint8Array([2]), snapshotBytes: snapBytes(2) });
+    await store.checkpoint('doc-snap', { manifestBytes: new Uint8Array([3]), snapshotBytes: snapBytes(3) });
+    const files = (await store.listFiles('doc-snap')).sort();
+    expect(files).toEqual([OPFS_POINTER_FILE, manifestFileName(3), snapshotFileName(3)].sort());
+  });
+
+  it('a crash before the pointer swap leaves the previous snapshot + manifest valid', async () => {
+    const { store } = makeStore(new FakeLockManager());
+    await store.checkpoint('doc-snap', {
+      manifestBytes: new TextEncoder().encode(JSON.stringify({ v: 'good' })),
+      snapshotBytes: snapBytes(11),
+    });
+    // Crash simulation: a partial next snapshot exists but CURRENT never flipped.
+    await store.writeFile('doc-snap', snapshotFileName(2), new Uint8Array([9, 9, 9]));
+    const pointer = await store.readPointer('doc-snap');
+    expect(pointer!.manifest).toBe(manifestFileName(1));
+    expect(pointer!.snapshot).toBe(snapshotFileName(1));
+    expect(await store.readFile('doc-snap', pointer!.snapshot!)).toEqual(snapBytes(11));
+  });
+
+  it('a failed snapshot write rejects the checkpoint and leaves the WAL + pointer intact', async () => {
+    const { store, root } = makeStore(new FakeLockManager());
+    await store.checkpoint('doc-snap', { manifestBytes: new Uint8Array([1]), snapshotBytes: snapBytes(1) });
+    // Hold a sync handle on the NEXT snapshot file so the checkpoint's write hits
+    // NoModificationAllowedError — simulates a failed raster snapshot write.
+    const heldFile = (await docDirOf(root, 'doc-snap').getFileHandle(snapshotFileName(2), {
+      create: true,
+    })) as FakeOpfsFile;
+    await heldFile.createSyncAccessHandle(); // intentionally NOT closed
+    const walBytes = new Uint8Array([7, 7, 7, 7]);
+    await store.appendBytes('doc-snap', OPFS_WAL_FILE, walBytes);
+    await expect(
+      store.checkpoint('doc-snap', {
+        manifestBytes: new Uint8Array([2]),
+        snapshotBytes: snapBytes(2),
+        truncateWal: true,
+      })
+    ).rejects.toThrow();
+    // The snapshot write failed BEFORE the pointer swap → WAL not truncated,
+    // pointer not flipped, previous raster still referenced.
+    expect(await store.readFile('doc-snap', OPFS_WAL_FILE)).toEqual(walBytes);
+    const pointer = await store.readPointer('doc-snap');
+    expect(pointer!.seq).toBe(1);
+    expect(pointer!.snapshot).toBe(snapshotFileName(1));
   });
 });
 

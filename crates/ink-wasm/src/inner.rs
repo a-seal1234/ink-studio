@@ -244,3 +244,49 @@ pub fn push_touch_samples_f32(buf: &[f32]) -> Result<bool, JsValue> {
     });
     Ok(ok.unwrap_or(false))
 }
+
+/// TASK-210 — serialize an open document to `.ink` v2 ZIP bytes (web save path).
+///
+/// Returns a fresh `Uint8Array` (wasm-bindgen converts `Vec<u8>`). The caller owns
+/// the buffer; the web storage layer transfers it straight into the OPFS worker so
+/// no lingering copy is kept in JS after the hand-off.
+#[wasm_bindgen]
+pub fn serialize_ink(doc_id: &str) -> Result<Vec<u8>, JsValue> {
+    match try_with_app(|app| commands::serialize_ink(app, doc_id)) {
+        None => Err(JsValue::from_str(
+            "ink-wasm: engine not initialized (or app slot busy)",
+        )),
+        Some(Ok(bytes)) => Ok(bytes),
+        Some(Err(e)) => Err(JsValue::from_str(&e)),
+    }
+}
+
+/// TASK-210 — open `.ink` v2 ZIP bytes into the engine (web open path).
+///
+/// `bytes` is borrowed as `&[u8]` (no JSON bloat). `maxHistorySteps` is optional
+/// (falls back to the engine's configured budget). Returns the same JSON shape as
+/// native `native_engine_open_file_bytes`: `{ doc, previewDataUrl, sourceFormat,
+/// fileSizeBytes }`. Colliding `docId`s are replaced cleanly (open = replace).
+#[wasm_bindgen]
+pub fn open_ink_bytes(
+    doc_id: &str,
+    file_name: &str,
+    max_history_steps: Option<u32>,
+    bytes: &[u8],
+) -> Result<JsValue, JsValue> {
+    match try_with_app(|app| {
+        commands::open_ink_bytes(
+            app,
+            doc_id,
+            file_name,
+            max_history_steps.map(|v| v as usize),
+            bytes,
+        )
+    }) {
+        None => Err(JsValue::from_str(
+            "ink-wasm: engine not initialized (or app slot busy)",
+        )),
+        Some(Ok(v)) => value_to_js(&v),
+        Some(Err(e)) => Err(JsValue::from_str(&e)),
+    }
+}

@@ -43,6 +43,12 @@ import {
 } from '../utils/artworkTimeTracker';
 import { shortcutManager } from '../utils/shortcutManager';
 import { recoveryService, CrashedSessionInfo } from '../services/recoveryService';
+// TASK-210 — web OPFS persistence: storage facade + engine `.ink` serialize binding
+// + web-engine detection, so the live web app can create/open/save/rename/close
+// documents through webDocumentStorage instead of the native disk/dialog paths.
+import { webDocumentStorage, WebStorageLockConflictError } from '../utils/webStorage/webDocumentStorage';
+import { webSerializeInk } from '../utils/wasmEngineClient';
+import { isWebEngineMode } from '../utils/engineTransport';
 import { multiplayerService } from '../services/multiplayerService';
 import {
   colorSetsStoreActions,
@@ -1656,8 +1662,20 @@ export function useDocumentLifecycle({
       if (id === activeDocumentId) {
         documentStoreActions.setDocumentName(cleanName);
       }
+      // TASK-210 — web: keep doc-meta.json + the IndexedDB catalog in sync so the
+      // rename survives reload/bundle export. Best effort; a lock conflict (doc
+      // open in another tab) is surfaced, never a silent failure.
+      if (isWebEngineMode()) {
+        webDocumentStorage.renameDocument(id, cleanName).catch((err) => {
+          if (err instanceof WebStorageLockConflictError) {
+            showToast(t('This document is open in another tab — rename not saved'));
+          } else {
+            console.warn('[web] renameDocument failed:', err);
+          }
+        });
+      }
     },
-    [activeDocumentId]
+    [activeDocumentId, showToast]
   );
 
   const promptOpenFile = useCallback(
@@ -1924,6 +1942,94 @@ export function useDocumentLifecycle({
         const hasDirectTarget = Boolean(
           docSavedInfo?.handle || isRealNativeDiskPath(docSavedInfo?.path)
         );
+
+        // TASK-210 — web branch: persist to OPFS (catalog + manifest + best-effort
+        // `.ink` raster snapshot tied into the same pointer commit point) instead
+        // of the native disk/dialog path. A lock conflict (another tab holds the
+        // document) is surfaced as a read-only notice, never a silent crash.
+        if (isWebEngineMode()) {
+          try {
+            uiStoreActions.setLoading(true, t('Saving...'));
+            // Best-effort raster snapshot via the engine serialize binding. If it
+            // fails, SKIP the OPFS checkpoint (do NOT truncate the WAL, do NOT
+            // delete the last good snapshot) and keep the document dirty so the
+            // user can retry. Guardrail: never truncate the WAL if the snapshot
+            // fails.
+            let inkBytes: Uint8Array | null;
+            try {
+              inkBytes = await webSerializeInk(docId);
+            } catch {
+              inkBytes = null;
+            }
+            if (!inkBytes || inkBytes.byteLength === 0) {
+              showToast(
+                t(
+                  'Save deferred — the raster could not be serialized. Your changes are kept in the recovery log; please retry.'
+                )
+              );
+              return 'error';
+            }
+            // Build the OPFS manifest from the live document state, stripping
+            // non-serializable transient layer fields (mask canvas / thumbnails)
+            // so it matches recoveryService's manifest shape (open/recovery agree).
+            const cleanLayers = docLayers.map(
+              ({ maskCanvas: _mc, maskThumbnailUrl: _mt, ...rest }) => ({
+                ...rest,
+                thumbnailUrl: '',
+              })
+            );
+            const manifest = {
+              sessionId: docId,
+              documentName: cleanNameForSave,
+              width: docDims.width,
+              height: docDims.height,
+              dpi: docDims.dpi,
+              colorMode: docColorMode,
+              layers: cleanLayers,
+              activeLayerId:
+                (isActive
+                  ? useDocumentStore.getState().activeLayerId
+                  : targetDoc.activeLayerId) || cleanLayers[0]?.id || '',
+              timestamp: Date.now(),
+              workTimeMs: docWorkTimeMs,
+              timelapse: tlMeta ?? null,
+              perspectiveRuler: docData.perspectiveRuler ?? null,
+              straightRuler: docData.straightRuler ?? null,
+              animationTimeline: docData.animationTimeline ?? null,
+            };
+            await webDocumentStorage.saveDocument(
+              docId,
+              { manifest, title: cleanNameForSave, inkBytes },
+              { truncateWal: true }
+            );
+            applySavedMetadata(
+              {
+                name: `${cleanNameForSave}.ink`,
+                extension: '.ink',
+                size: inkBytes?.byteLength ?? 0,
+              },
+              true
+            );
+            void recoveryService.markCleanSaved(docId);
+            return 'saved';
+          } catch (err: unknown) {
+            if (err instanceof WebStorageLockConflictError) {
+              showToast(
+                t('This document is open in another tab — changes saved locally when possible')
+              );
+              return 'canceled';
+            }
+            const msg = err instanceof Error ? err.message : String(err);
+            void uiStoreActions.alertDialog({
+              title: t('Save Failed'),
+              message: t('Failed to save file.'),
+              detail: msg,
+            });
+            return 'error';
+          } finally {
+            uiStoreActions.setLoading(false, '');
+          }
+        }
 
         // Phase 2 Native Rust Direct `.ink` Save: reads sparse tiles straight from crates/ink-engine
         // with Rayon parallel compression and atomic disk write — ZERO JS pixel transfer!

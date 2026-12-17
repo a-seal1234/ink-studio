@@ -32,6 +32,7 @@ import {
   parseManifestSeq,
   sanitizeRelPath,
   sanitizeStorageKey,
+  snapshotFileName,
 } from './types';
 import { OpfsClientLike, getOpfsClient, isWebStorageRuntimeSupported } from './opfsClient';
 import {
@@ -245,9 +246,13 @@ export class WebDocumentStorage {
     }
 
     // 2. Atomic checkpoint — manifest file + CURRENT pointer swap (+ optional WAL compaction).
+    //    TASK-210 — the `.ink` raster snapshot rides the SAME commit point: it is
+    //    written as a generation-numbered snapshot file at this seq, referenced by
+    //    the pointer, and compacted together with the manifest (never independent).
     const manifestBytes = toBytes(payload.manifest);
     const result = await client.checkpoint(key, {
       manifestBytes,
+      snapshotBytes: payload.inkBytes ?? null,
       truncateWal: opts.truncateWal === true,
     });
 
@@ -333,12 +338,39 @@ export class WebDocumentStorage {
       walCorruptedTail = parsed.corruptedTail;
     }
 
+    // TASK-210 — resolve the `.ink` raster snapshot paired with the resolved
+    // manifest. The checkpoint writes snapshot-NNNNNN.ink at the SAME seq as
+    // manifest-NNNNNN.json, so prefer the pointer's explicit reference and fall
+    // back to deriving the name from the manifest's generation seq (covers the
+    // fallback-scan path where the pointer was torn/corrupt).
+    let snapshotFile: string | null = null;
+    if (pointer?.snapshot && files.includes(pointer.snapshot)) {
+      snapshotFile = pointer.snapshot;
+    } else {
+      const manifestSeq = parseManifestSeq(manifestFile);
+      if (manifestSeq !== null) {
+        const derived = snapshotFileName(manifestSeq);
+        if (files.includes(derived)) snapshotFile = derived;
+      }
+    }
+    let inkBytes: Uint8Array | null = null;
+    if (snapshotFile) {
+      const snapBytes = await client.readFile(key, snapshotFile);
+      if (snapBytes && snapBytes.byteLength > 0) {
+        inkBytes = snapBytes;
+      } else {
+        snapshotFile = null; // referenced file missing/empty → treat as no snapshot
+      }
+    }
+
     return {
       docId: key,
       manifest,
       manifestFile,
       strokes,
       tiles,
+      inkBytes,
+      snapshotFile,
       hasPdf: pdfSize !== null && pdfSize > 0,
       pdfSize: pdfSize ?? 0,
       walFrameCount,
@@ -351,6 +383,39 @@ export class WebDocumentStorage {
     // Throws WebStorageLockConflictError when another tab holds the document.
     await this.deps.client.deleteDoc(key);
     await this.safeDeleteCatalogEntry(key);
+  }
+
+  /**
+   * TASK-210 — rename a stored document: update `doc-meta.json` (the title that
+   * travels WITH the document) and the IndexedDB catalog entry so both stay in
+   * sync. No checkpoint/seq change — a rename is display metadata only, not a
+   * document-content commit. Throws WebStorageLockConflictError when another
+   * tab holds the document's write lock (surfaced, never a silent crash).
+   */
+  async renameDocument(docId: string, title: string): Promise<void> {
+    const key = sanitizeStorageKey(docId);
+    const existing = await this.getDocument(key);
+    const resolvedTitle = title.trim() || existing?.title || key;
+    const resolvedMeta = existing?.meta ?? null;
+    await this.deps.client.writeFile(
+      key,
+      OPFS_DOC_META_FILE,
+      encoder.encode(
+        JSON.stringify({
+          title: resolvedTitle,
+          meta: resolvedMeta,
+          schemaVersion: WEB_STORAGE_SCHEMA_VERSION,
+        })
+      )
+    );
+    await this.safePutCatalogEntry({
+      docId: key,
+      title: resolvedTitle,
+      updatedAt: Date.now(),
+      schemaVersion: WEB_STORAGE_SCHEMA_VERSION,
+      thumbnail: existing?.thumbnail ?? null,
+      meta: resolvedMeta,
+    });
   }
 
   /** Release this tab's write session (lock + sync handles) for a document. */

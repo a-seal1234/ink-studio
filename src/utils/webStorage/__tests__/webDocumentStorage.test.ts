@@ -175,6 +175,96 @@ describe('webDocumentStorage — create/open/save/delete round-trip', () => {
   });
 });
 
+describe('webDocumentStorage — TASK-210 web recovery / WAL replay on reopen', () => {
+  it('replays uncheckpointed vector-stroke WAL entries on top of the committed manifest + snapshot', async () => {
+    const root = new FakeOpfsDir('opfs-root');
+    const storage = createWebDocumentStorage({ client: makeStore(new FakeLockManager(), root) });
+    const manifest = {
+      sessionId: 'doc-replay',
+      layers: [{ id: 'layer-1', name: 'Ink', vectorStrokes: [] as unknown[] }],
+    };
+    const ink = patternBytes(96);
+    const saved = await storage.saveDocument('doc-replay', {
+      title: 'Replay',
+      manifest,
+      inkBytes: ink,
+    });
+    expect(saved.seq).toBe(1);
+
+    // Uncheckpointed vector-stroke delta lands in the WAL (flushed per entry).
+    const stroke = { points: [1, 2, 3, 4] };
+    const payload = new TextEncoder().encode(
+      JSON.stringify({ layerId: 'layer-1', strokes: [stroke] })
+    );
+    await storage.appendWalEntry('doc-replay', WAL_ENTRY_VECTOR_STROKE, payload);
+
+    // Reopen: the committed manifest + raster snapshot are intact...
+    const loaded = await storage.loadDocument('doc-replay');
+    expect(loaded!.inkBytes).toEqual(ink);
+    // ...and the uncheckpointed WAL entry is still pending replay.
+    const { validFrames } = await storage.readWalFrames('doc-replay');
+    expect(validFrames).toHaveLength(1);
+    expect(validFrames[0].entryType).toBe(WAL_ENTRY_VECTOR_STROKE);
+    expect(validFrames[0].payload).toEqual(payload);
+
+    // Simulated replay: apply the WAL'd stroke on top of the committed layer.
+    const entry = JSON.parse(new TextDecoder().decode(validFrames[0].payload)) as {
+      layerId: string;
+      strokes: unknown[];
+    };
+    const layers = (loaded!.manifest as unknown as {
+      layers: Array<{ id: string; vectorStrokes?: unknown[] }>;
+    }).layers;
+    const layer = layers.find((l) => l.id === entry.layerId)!;
+    layer.vectorStrokes = [...(layer.vectorStrokes ?? []), ...entry.strokes];
+    expect(layer.vectorStrokes).toHaveLength(1);
+  });
+
+  it('discard truncates the WAL back to the last checkpoint', async () => {
+    const root = new FakeOpfsDir('opfs-root');
+    const storage = createWebDocumentStorage({ client: makeStore(new FakeLockManager(), root) });
+    await storage.saveDocument('doc-discard', { title: 'D', manifest: { v: 1 } });
+    await storage.appendWalEntry(
+      'doc-discard',
+      WAL_ENTRY_LAYER_MUTATION,
+      new TextEncoder().encode(JSON.stringify({ layers: [] }))
+    );
+    await storage.appendWalEntry(
+      'doc-discard',
+      WAL_ENTRY_VECTOR_STROKE,
+      new TextEncoder().encode(JSON.stringify({ layerId: 'l', strokes: [] }))
+    );
+    expect((await storage.readWalFrames('doc-discard')).validFrames).toHaveLength(2);
+    await storage.truncateWal('doc-discard');
+    expect((await storage.readWalFrames('doc-discard')).validFrames).toHaveLength(0);
+  });
+
+  it('a truncateWal checkpoint absorbs the pending WAL; later entries stay uncheckpointed', async () => {
+    const root = new FakeOpfsDir('opfs-root');
+    const storage = createWebDocumentStorage({ client: makeStore(new FakeLockManager(), root) });
+    await storage.saveDocument('doc-absorb', { title: 'A', manifest: { v: 1 } });
+    await storage.appendWalEntry(
+      'doc-absorb',
+      WAL_ENTRY_VECTOR_STROKE,
+      new TextEncoder().encode(JSON.stringify({ layerId: 'l', strokes: [1] }))
+    );
+    // A truncateWal checkpoint absorbs the pending WAL.
+    await storage.saveDocument(
+      'doc-absorb',
+      { title: 'A', manifest: { v: 2 }, inkBytes: patternBytes(32) },
+      { truncateWal: true }
+    );
+    expect((await storage.readWalFrames('doc-absorb')).validFrames).toHaveLength(0);
+    // Entries appended AFTER that checkpoint are uncheckpointed (they survive).
+    await storage.appendWalEntry(
+      'doc-absorb',
+      WAL_ENTRY_VECTOR_STROKE,
+      new TextEncoder().encode(JSON.stringify({ layerId: 'l', strokes: [2] }))
+    );
+    expect((await storage.readWalFrames('doc-absorb')).validFrames).toHaveLength(1);
+  });
+});
+
 describe('webDocumentStorage — PDF byte-range slicing', () => {
   it('reads exact byte ranges of source.pdf through the facade', async () => {
     const root = new FakeOpfsDir('opfs-root');

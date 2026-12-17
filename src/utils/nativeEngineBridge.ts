@@ -18,7 +18,7 @@ import type {
   PressureCurveSettings,
 } from '../types/settings';
 import { resolveDualBrushConfig } from './dualBrushConfig';
-import { webIngestDirtyRect } from './wasmEngineClient';
+import { webIngestDirtyRect, webOpenInkBytes } from './wasmEngineClient';
 import {
   isEngineBackendActive,
   isWebEngineEnabled,
@@ -2548,6 +2548,18 @@ export async function openNativeDocumentBytes(
   bytes: Uint8Array
 ): Promise<NativeOpenDocumentResult> {
   const openPromise = (async () => {
+    // TASK-210 — web branch: route `.ink` opens through the dedicated
+    // `open_ink_bytes` wasm binding (raw bytes borrowed as &[u8], no JSON
+    // bloat) instead of the `native_engine_open_file_bytes` dispatch stub.
+    // Colliding docIds are replaced cleanly by the binding. Other formats keep
+    // the existing dispatch path.
+    if (isWebEngineMode() && fileName.toLowerCase().endsWith('.ink')) {
+      const result = (await webOpenInkBytes({ docId, fileName, bytes })) as
+        | NativeOpenDocumentResult
+        | undefined;
+      if (result && result.doc) return result;
+      throw new Error(`ink-wasm open_ink_bytes returned no document meta for ${docId}`);
+    }
     const invoke = await getTauriInvoke();
     const payload =
       bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength

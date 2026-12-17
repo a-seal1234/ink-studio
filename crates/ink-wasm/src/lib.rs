@@ -15,6 +15,12 @@ mod inner;
 #[cfg(target_arch = "wasm32")]
 pub use inner::*;
 
+// TASK-210 — web `.ink` serialize/open core logic. Pure Rust (no wasm types), so
+// it compiles on every target: the wasm32 dispatch bindings in `commands.rs`/
+// `inner.rs` call it, and the desktop-target unit tests below exercise the
+// serialize→open round-trip where the wasm engine cannot be constructed.
+pub mod storage;
+
 // Desktop test-only inclusion of the app slot module: `app.rs` itself is
 // wasm-agnostic (RefCell slot + re-entrancy guards), so its semantics are
 // unit-tested on the host target, where the wasm `EngineHandle` cannot be

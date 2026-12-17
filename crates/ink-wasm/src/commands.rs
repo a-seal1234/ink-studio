@@ -783,6 +783,59 @@ fn stub_default(cmd: &str) -> Value {
     }
 }
 
+// ---- TASK-210 web `.ink` persistence bindings (serialize / open) ----
+
+/// Serialize an open document to `.ink` v2 ZIP bytes (web save path).
+///
+/// Barrier-flushes the active stroke first so the snapshot includes the current
+/// stroke (mirrors native `save_document_ink_streaming`), then delegates to the
+/// pure-Rust core in `crate::storage` (CoW snapshot + `serialize_ink_document`
+/// with `scratch = None` — wasm32 has L3 scratch paging disabled since TASK-207).
+pub fn serialize_ink(app: &mut WasmApp, doc_id: &str) -> Result<Vec<u8>, String> {
+    app.handle.barrier_flush_active_stroke(true);
+    let docs = app.handle.documents();
+    let mgr = docs.read();
+    crate::storage::serialize_ink_from_manager(&mgr, doc_id)
+}
+
+/// Open `.ink` v2 ZIP bytes into the engine (web open path).
+///
+/// Delegates to the pure-Rust core in `crate::storage` (parse + collision-safe
+/// insert/activate), then refreshes the viewport / tile textures / dirty flags
+/// so the raster pixels actually display on the canvas.
+pub fn open_ink_bytes(
+    app: &mut WasmApp,
+    doc_id: &str,
+    file_name: &str,
+    max_history_steps: Option<usize>,
+    bytes: &[u8],
+) -> Result<Value, String> {
+    let max_history = max_history_steps.unwrap_or_else(|| {
+        app.handle
+            .documents()
+            .read()
+            .budget_config()
+            .max_history_steps
+    });
+    let result = {
+        let docs = app.handle.documents();
+        let mut mgr = docs.write();
+        crate::storage::open_ink_bytes_from_manager(
+            &mut mgr,
+            doc_id,
+            file_name,
+            max_history,
+            bytes,
+        )?
+    };
+    // Refresh active viewport + tile textures + dirty flags so the newly
+    // hydrated raster pixels render on the next frame.
+    app.handle.send_command(EngineCommand::SyncActiveDocument);
+    app.handle.send_command(EngineCommand::InvalidateCompositorCache);
+    app.handle.send_command(EngineCommand::RequestRepaint);
+    Ok(result)
+}
+
 /// barrier-flush → mutate → sync, mirroring native_docs::undo/redo.
 fn history_mutation(app: &mut WasmApp, args: &Value, redo: bool) -> Result<Value, String> {
     let doc_id = doc_id_of(app, args);

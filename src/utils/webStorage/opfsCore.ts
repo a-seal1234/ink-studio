@@ -19,6 +19,7 @@ import {
   OPFS_DOCS_DIR,
   OPFS_NAMESPACE_DIR,
   OPFS_POINTER_FILE,
+  OPFS_SNAPSHOT_PREFIX,
   OPFS_WAL_FILE,
   StoragePointer,
   WebStorageError,
@@ -27,6 +28,7 @@ import {
   manifestFileName,
   sanitizeRelPath,
   sanitizeStorageKey,
+  snapshotFileName,
 } from './types';
 
 // ---- narrow structural interfaces (real OPFS handles satisfy these; fakes
@@ -462,22 +464,34 @@ export class OpfsDocumentStore {
       const schemaVersion = Number.isFinite(parsed.schemaVersion)
         ? (parsed.schemaVersion as number)
         : WEB_STORAGE_SCHEMA_VERSION;
-      return { schemaVersion, manifest: parsed.manifest, seq, updatedAt };
+      // TASK-210 — optional `.ink` snapshot referenced by this commit.
+      const snapshot =
+        typeof parsed?.snapshot === 'string' && parsed.snapshot ? parsed.snapshot : null;
+      return { schemaVersion, manifest: parsed.manifest, snapshot, seq, updatedAt };
     } catch {
       return null; // torn pointer from a crash mid-swap → caller falls back to scan
     }
   }
 
   /**
-   * Atomic checkpoint: write the new manifest to its own file and flush, then
-   * flip the CURRENT pointer (the only commit point), then optionally compact
-   * (delete superseded manifests + truncate the WAL). A crash before the flip
-   * leaves the previous pointer valid; a crash mid-manifest-write leaves an
-   * unreferenced partial file the load-time fallback scan skips.
+   * Atomic checkpoint: write the new manifest (and, when provided, the TASK-210
+   * `.ink` raster snapshot) to their own generation-numbered files and flush,
+   * then flip the CURRENT pointer (the only commit point), then optionally
+   * compact (delete superseded manifests + snapshots + truncate the WAL).
+   *
+   * A crash before the flip leaves the previous pointer valid; a crash
+   * mid-write leaves unreferenced partial files the load-time fallback scan
+   * skips. The snapshot is tied into the SAME commit point as the manifest —
+   * it is never overwritten independently of WAL truncation / seq advancement.
    */
   async checkpoint(
     docId: string,
-    opts: { manifestBytes: Uint8Array; truncateWal?: boolean }
+    opts: {
+      manifestBytes: Uint8Array;
+      /** TASK-210 — `.ink` v2 ZIP raster snapshot (null/absent = metadata-only). */
+      snapshotBytes?: Uint8Array | null;
+      truncateWal?: boolean;
+    }
   ): Promise<CheckpointResult> {
     return this.requireSession(docId).then(async (session) => {
       const pointer = await this.readPointer(docId);
@@ -492,11 +506,23 @@ export class OpfsDocumentStore {
       }
       hManifest.flush();
 
+      // 1b. TASK-210 — new `.ink` raster snapshot file (same generation seq),
+      //     flushed before the pointer flip so raster + manifest commit together.
+      let snapshotFile: string | null = null;
+      if (opts.snapshotBytes && opts.snapshotBytes.byteLength > 0) {
+        snapshotFile = snapshotFileName(nextSeq);
+        const hSnap = await this.sessionHandle(session, docId, snapshotFile, true);
+        hSnap.truncate(0);
+        hSnap.write(opts.snapshotBytes, { at: 0 });
+        hSnap.flush();
+      }
+
       // 2. Pointer swap — the commit point.
       const updatedAt = this.now();
       const pointerJson = JSON.stringify({
         schemaVersion: WEB_STORAGE_SCHEMA_VERSION,
         manifest: manifestFile,
+        ...(snapshotFile ? { snapshot: snapshotFile } : {}),
         seq: nextSeq,
         updatedAt,
       });
@@ -505,9 +531,11 @@ export class OpfsDocumentStore {
       hPointer.write(asTextEncoder().encode(pointerJson), { at: 0 });
       hPointer.flush();
 
-      // 3. Compaction (best effort): drop superseded manifests, then the WAL —
-      //    safe only AFTER the pointer swap made the new manifest durable.
+      // 3. Compaction (best effort): drop superseded manifests AND snapshots,
+      //    then the WAL — safe only AFTER the pointer swap made the new
+      //    manifest + snapshot durable.
       await this.deleteSupersededManifests(docId, manifestFile);
+      await this.deleteSupersededSnapshots(docId, snapshotFile);
       if (opts.truncateWal) {
         try {
           const hWal = await this.sessionHandle(session, docId, OPFS_WAL_FILE, true);
@@ -518,7 +546,7 @@ export class OpfsDocumentStore {
         }
       }
 
-      return { manifestFile, seq: nextSeq, updatedAt };
+      return { manifestFile, snapshotFile, seq: nextSeq, updatedAt };
     });
   }
 
@@ -539,6 +567,39 @@ export class OpfsDocumentStore {
           await dir.remove(name);
         } catch {
           // best effort — stale manifests are harmless
+        }
+      }
+    } catch {
+      // best effort
+    }
+  }
+
+  /**
+   * TASK-210 — delete superseded `.ink` snapshot files (everything except
+   * `keepFile`). When `keepFile` is null this checkpoint carried no raster, so
+   * ALL snapshots are dropped (the pointer no longer references any).
+   */
+  private async deleteSupersededSnapshots(
+    docId: string,
+    keepFile: string | null
+  ): Promise<void> {
+    try {
+      const dir = await this.docDir(docId, false);
+      const doomed: string[] = [];
+      for await (const [name, handle] of dir.entries()) {
+        if (
+          handle.kind === 'file' &&
+          name !== keepFile &&
+          name.startsWith(OPFS_SNAPSHOT_PREFIX)
+        ) {
+          doomed.push(name);
+        }
+      }
+      for (const name of doomed) {
+        try {
+          await dir.remove(name);
+        } catch {
+          // best effort — stale snapshots are harmless
         }
       }
     } catch {

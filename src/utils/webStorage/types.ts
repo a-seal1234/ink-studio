@@ -40,6 +40,14 @@ export const OPFS_NAMESPACE_DIR = 'inkstudio';
 export const OPFS_DOCS_DIR = 'docs';
 export const OPFS_POINTER_FILE = 'CURRENT';
 export const OPFS_MANIFEST_PREFIX = 'manifest-';
+/**
+ * TASK-210 — generation-numbered `.ink` v2 ZIP raster snapshot. Tied into the
+ * SAME `CURRENT` pointer commit point as the manifest (written + flushed at the
+ * checkpoint seq, referenced by the pointer, compacted together) so an abrupt
+ * tab close can never leave a half-updated raster independent of the WAL/seq.
+ */
+export const OPFS_SNAPSHOT_PREFIX = 'snapshot-';
+export const OPFS_SNAPSHOT_EXT = '.ink';
 export const OPFS_DOC_META_FILE = 'doc-meta.json';
 export const OPFS_STROKES_FILE = 'strokes.json';
 export const OPFS_TILES_DIR = 'tiles';
@@ -71,6 +79,13 @@ export interface WebDocumentPayload {
   tiles?: Record<string, Uint8Array> | null;
   /** Original PDF bytes (stored as source.pdf, byte-range readable). */
   pdf?: Uint8Array | null;
+  /**
+   * TASK-210 — `.ink` v2 ZIP raster snapshot (opaque bytes from the engine's
+   * `serialize_ink` binding). When present it is written as a generation-numbered
+   * `snapshot-NNNNNN.ink` file tied into the SAME `CURRENT` pointer commit point
+   * as the manifest, so raster + WAL stay consistent across a crash.
+   */
+  inkBytes?: Uint8Array | null;
   /** Optional preview stored as thumbnail.png + catalog entry. */
   thumbnail?: Uint8Array | null;
   meta?: Record<string, unknown> | null;
@@ -83,6 +98,10 @@ export interface LoadedWebDocument {
   manifestFile: string;
   strokes: unknown;
   tiles: Record<string, Uint8Array>;
+  /** TASK-210 — `.ink` raster snapshot bytes (null when none was checkpointed). */
+  inkBytes: Uint8Array | null;
+  /** TASK-210 — which snapshot file the pointer resolves to (null when none). */
+  snapshotFile: string | null;
   hasPdf: boolean;
   pdfSize: number;
   /** Uncheckpointed WAL frames pending replay by the consumer. */
@@ -106,12 +125,19 @@ export interface WebStorageInitResult {
 export interface StoragePointer {
   schemaVersion: number;
   manifest: string;
+  /**
+   * TASK-210 — generation-numbered `.ink` snapshot referenced by this commit.
+   * Optional (absent/null when the checkpoint carried no raster snapshot).
+   */
+  snapshot?: string | null;
   seq: number;
   updatedAt: number;
 }
 
 export interface CheckpointResult {
   manifestFile: string;
+  /** TASK-210 — snapshot file written at this seq (null when none provided). */
+  snapshotFile: string | null;
   seq: number;
   updatedAt: number;
 }
@@ -179,11 +205,25 @@ export function manifestFileName(seq: number): string {
   return `${OPFS_MANIFEST_PREFIX}${String(seq).padStart(6, '0')}.json`;
 }
 
+/** TASK-210 — generation-numbered `.ink` snapshot file name for a seq. */
+export function snapshotFileName(seq: number): string {
+  return `${OPFS_SNAPSHOT_PREFIX}${String(seq).padStart(6, '0')}${OPFS_SNAPSHOT_EXT}`;
+}
+
 /** Extract the sequence number from a manifest file name (null when not one). */
 export function parseManifestSeq(fileName: string): number | null {
   if (!fileName.startsWith(OPFS_MANIFEST_PREFIX) || !fileName.endsWith('.json')) {
     return null;
   }
   const seq = parseInt(fileName.slice(OPFS_MANIFEST_PREFIX.length, -'.json'.length), 10);
+  return Number.isFinite(seq) ? seq : null;
+}
+
+/** TASK-210 — extract the seq from a `.ink` snapshot file name (null when not one). */
+export function parseSnapshotSeq(fileName: string): number | null {
+  if (!fileName.startsWith(OPFS_SNAPSHOT_PREFIX) || !fileName.endsWith(OPFS_SNAPSHOT_EXT)) {
+    return null;
+  }
+  const seq = parseInt(fileName.slice(OPFS_SNAPSHOT_PREFIX.length, -OPFS_SNAPSHOT_EXT.length), 10);
   return Number.isFinite(seq) ? seq : null;
 }

@@ -14,9 +14,13 @@ import {
   AnimationTimeline,
 } from '../types/editor';
 import { PerspectiveRuler, StraightRuler } from '../types/perspective';
-import { deflateAsync } from '../utils/asyncCompression';
+import { deflateAsync, inflateAsync } from '../utils/asyncCompression';
 import { artworkTimeTracker } from '../utils/artworkTimeTracker';
 import { isNativeCanvasActive, nativeRecoveryCheckpoint } from '../utils/nativeEngineBridge';
+// TASK-210: web persistence branch — OPFS WAL/checkpoint via the storage facade,
+// and the engine `.ink` serialize binding for best-effort raster snapshots.
+import { webDocumentStorage } from '../utils/webStorage/webDocumentStorage';
+import { webSerializeInk } from '../utils/wasmEngineClient';
 // TASK-209: WAL frame format moved to utils/webStorage/walFormat (shared with the
 // web OPFS storage stack). Local imports for the entry types used below.
 import {
@@ -326,6 +330,57 @@ class RecoveryService {
   }
 
   private manifestProvider: (() => DocumentManifest | null) | null = null;
+  /** TASK-210 — web visibilitychange/pagehide checkpoint hooks installed once. */
+  private webLifecycleHooksInstalled = false;
+
+  /**
+   * TASK-210 — true when the WEB OPFS persistence branch is active: not a Tauri
+   * desktop/Android runtime AND the storage worker runtime is available. In Node
+   * (vitest) `isSupported()` is false, so the native paths stay untouched.
+   */
+  private isWebPersistenceActive(): boolean {
+    if (isTauriEnvironment()) return false;
+    try {
+      return webDocumentStorage.isSupported();
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * TASK-210 — true when recovery WAL/checkpoint writes are allowed on the
+   * current runtime: native Tauri OR the active web OPFS branch. Used by the
+   * stroke/mutation gates and the idle-checkpoint timer so web behaves like
+   * native (journal + checkpoint) without touching the Tauri invoke paths.
+   */
+  private canWriteRecovery(): boolean {
+    return isTauriEnvironment() || this.isWebPersistenceActive();
+  }
+
+  /**
+   * TASK-210 — install best-effort web checkpoint triggers. Raster tiles are
+   * snapshotted at checkpoint time (not per-stroke in the WAL), so we flush a
+   * checkpoint when the tab is hidden or torn down. These are BEST EFFORT: an
+   * abrupt kill mid-raster-stroke recovers up to the last checkpoint plus any
+   * WAL'd vector/layer metadata (the WAL appends are flushed per-entry).
+   */
+  public installWebPersistenceHooks(): void {
+    if (this.webLifecycleHooksInstalled) return;
+    if (isTauriEnvironment()) return;
+    if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    if (!this.isWebPersistenceActive()) return;
+    this.webLifecycleHooksInstalled = true;
+    const flushNow = () => {
+      const sid = this.currentSessionId;
+      if (sid && this.dirtySinceCheckpoint && !this.isDrawingActive) {
+        void this.triggerCheckpoint(sid);
+      }
+    };
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') flushNow();
+    });
+    window.addEventListener('pagehide', flushNow);
+  }
 
   public getCurrentSessionId(): string | null {
     return this.currentSessionId;
@@ -420,7 +475,7 @@ class RecoveryService {
         clearTimeout(this.idleCheckpointTimer);
         this.idleCheckpointTimer = null;
       }
-    } else if (this.dirtySinceCheckpoint && this.currentSessionId && isTauriEnvironment()) {
+    } else if (this.dirtySinceCheckpoint && this.currentSessionId && this.canWriteRecovery()) {
       if (this.strokesSinceCheckpoint >= CHECKPOINT_STROKE_THRESHOLD) {
         this.strokesSinceCheckpoint = 0;
         void this.triggerCheckpoint(this.currentSessionId);
@@ -515,7 +570,38 @@ class RecoveryService {
       this.layerMutationDebounceTimer = null;
     }
 
-    if (!isTauriEnvironment()) return;
+    // TASK-210 — web branch: ensure the OPFS document exists (catalog entry +
+    // initial manifest checkpoint) so a freshly created/opened tab is persisted
+    // even before the first explicit save, and install the best-effort
+    // visibility/pagehide checkpoint hooks. Never blocks boot.
+    if (!isTauriEnvironment()) {
+      if (!this.isWebPersistenceActive()) return;
+      this.installWebPersistenceHooks();
+      try {
+        const existing = await webDocumentStorage.getDocument(sessionId);
+        if (!existing) {
+          const rawManifest = manifestProvider();
+          const safeManifest = rawManifest
+            ? {
+                ...rawManifest,
+                layers: this.stripLayerTransientFields(rawManifest.layers),
+              }
+            : null;
+          if (safeManifest) {
+            await webDocumentStorage.saveDocument(sessionId, {
+              manifest: safeManifest,
+              title: safeManifest.documentName,
+            });
+          }
+        }
+        if (this.currentSessionId === sessionId) {
+          this.sessionInitializedOnDisk = true;
+        }
+      } catch (err) {
+        console.warn('[RecoveryService] Web initSession failed (non-blocking):', err);
+      }
+      return;
+    }
 
     try {
       const rawManifest = manifestProvider();
@@ -549,7 +635,7 @@ class RecoveryService {
     this.notifyNativeStrokeEnd();
 
     const activeId = sessionId || this.currentSessionId;
-    if (!activeId || !isTauriEnvironment()) return;
+    if (!activeId || !this.canWriteRecovery()) return;
 
     this.dirtySinceCheckpoint = true;
     this.dirtySeq++;
@@ -569,7 +655,21 @@ class RecoveryService {
     compressed: Uint8Array,
     label: string
   ): Promise<void> {
-    if (!isTauriEnvironment()) return;
+    // TASK-210 — web branch: append the INKW frame to the OPFS WAL (flushed
+    // per-entry, so vector/layer metadata is crash-safe between checkpoints).
+    if (!isTauriEnvironment()) {
+      if (!this.isWebPersistenceActive()) return;
+      try {
+        await webDocumentStorage.appendWalEntry(
+          sessionId,
+          entryType,
+          toExactUint8Array(compressed)
+        );
+      } catch (err) {
+        console.warn(`[RecoveryService] Non-blocking web WAL ${label} append error:`, err);
+      }
+      return;
+    }
     try {
       const invoke = await this.getInvoke();
       const payload = toExactUint8Array(compressed);
@@ -603,7 +703,7 @@ class RecoveryService {
     layerId?: string
   ): void {
     const activeId = sessionId || this.currentSessionId;
-    if (!activeId || !isTauriEnvironment()) return;
+    if (!activeId || !this.canWriteRecovery()) return;
 
     const gen = this.checkpointGeneration;
 
@@ -642,7 +742,7 @@ class RecoveryService {
     activeLayerId?: string
   ): void {
     const activeId = sessionId || this.currentSessionId;
-    if (!activeId || !isTauriEnvironment()) return;
+    if (!activeId || !this.canWriteRecovery()) return;
 
     const gen = this.checkpointGeneration;
     const strippedLayers = this.stripLayerTransientFields(layers, true);
@@ -694,7 +794,7 @@ class RecoveryService {
       clearTimeout(this.idleCheckpointTimer);
       this.idleCheckpointTimer = null;
     }
-    if (this.isDrawingActive || !isTauriEnvironment()) {
+    if (this.isDrawingActive || !this.canWriteRecovery()) {
       return;
     }
     this.idleCheckpointTimer = setTimeout(() => {
@@ -707,7 +807,7 @@ class RecoveryService {
    * Executes a non-blocking background native Rust checkpoint (`INKG v1` snapshot + PNG thumbnail).
    */
   public async triggerCheckpoint(sessionId: string): Promise<void> {
-    if (this.isCheckpointing || !isTauriEnvironment()) return;
+    if (this.isCheckpointing || !this.canWriteRecovery()) return;
     const activeId = sessionId || this.currentSessionId;
     if (!activeId || !this.dirtySinceCheckpoint) return;
 
@@ -728,7 +828,19 @@ class RecoveryService {
 
     try {
       await this.walQueue;
-      if (isNativeCanvasActive()) {
+      // TASK-210 — web checkpoint: OPFS saveDocument with a best-effort `.ink`
+      // raster snapshot (tied into the same pointer commit point as the manifest)
+      // and WAL compaction. Raster tiles are snapshotted HERE, not per-stroke.
+      if (!isTauriEnvironment()) {
+        await this.triggerWebCheckpoint(activeId);
+        this.checkpointGeneration++;
+        this.sessionInitializedOnDisk = true;
+        if (this.dirtySeq === capturedDirtySeq) {
+          this.dirtySinceCheckpoint = false;
+        } else {
+          this.resetIdleCheckpointTimer(activeId);
+        }
+      } else if (isNativeCanvasActive()) {
         const rawManifest = this.manifestProvider?.() || null;
         const safeManifest = rawManifest
           ? {
@@ -751,6 +863,63 @@ class RecoveryService {
     } finally {
       this.isCheckpointing = false;
     }
+  }
+
+  /**
+   * TASK-210 — web checkpoint: persist the current manifest to OPFS with a
+   * best-effort `.ink` raster snapshot (tied into the same pointer commit point)
+   * and compact the WAL. The snapshot is acquired via the engine `serialize_ink`
+   * binding; if the engine is not ready (or the doc isn't open in the engine) we
+   * fall back to a metadata-only checkpoint — the WAL still protects vector/layer
+   * metadata, and raster recovers up to the last snapshot checkpoint.
+   */
+  private async triggerWebCheckpoint(sessionId: string): Promise<void> {
+    const rawManifest = this.manifestProvider?.() || null;
+    const safeManifest = rawManifest
+      ? {
+          ...rawManifest,
+          layers: this.stripLayerTransientFields(rawManifest.layers),
+        }
+      : null;
+    if (!safeManifest) return;
+
+    // Best-effort raster snapshot via the engine serialize binding. If it fails
+    // (engine not ready / doc not open), SKIP the checkpoint entirely: do NOT
+    // truncate the WAL and do NOT delete the last good snapshot (a metadata-only
+    // checkpoint would orphan/destroy the raster). The WAL still protects
+    // vector/layer metadata and the next trigger retries. Guardrail: never
+    // truncate the WAL if the best-effort snapshot fails.
+    let inkBytes: Uint8Array | null;
+    try {
+      inkBytes = await webSerializeInk(sessionId);
+    } catch {
+      inkBytes = null;
+    }
+    if (!inkBytes || inkBytes.byteLength === 0) {
+      console.warn(
+        '[RecoveryService] Web checkpoint skipped — raster serialize unavailable; WAL + last snapshot preserved'
+      );
+      return;
+    }
+
+    // Derive strokes.json from the manifest layers (vector strokes per layer).
+    const strokesByLayer: Record<string, VectorStroke[]> = {};
+    for (const layer of safeManifest.layers) {
+      if (layer.vectorStrokes && layer.vectorStrokes.length > 0) {
+        strokesByLayer[layer.id] = layer.vectorStrokes;
+      }
+    }
+
+    await webDocumentStorage.saveDocument(
+      sessionId,
+      {
+        manifest: safeManifest,
+        title: safeManifest.documentName,
+        strokes: strokesByLayer,
+        inkBytes,
+      },
+      { truncateWal: true }
+    );
   }
 
   /**
@@ -789,6 +958,18 @@ class RecoveryService {
    * Called upon intentional tab closure.
    */
   public async closeSession(sessionId: string): Promise<void> {
+    // TASK-210 — web: release this tab's OPFS write session (lock + sync handles)
+    // so other tabs can write the document. No final checkpoint here: an
+    // intentional close may be a discard, and the reloadGuard + close prompt
+    // already protect unsaved work. The pagehide/visibility hooks handle
+    // best-effort raster flushing when the whole browser tab is torn down.
+    if (!isTauriEnvironment() && this.isWebPersistenceActive()) {
+      try {
+        await webDocumentStorage.closeDocument(sessionId);
+      } catch (err) {
+        console.warn('[RecoveryService] Web closeDocument failed:', err);
+      }
+    }
     await this.markCleanSaved(sessionId);
     if (this.currentSessionId === sessionId) {
       this.currentSessionId = null;
@@ -799,7 +980,39 @@ class RecoveryService {
    * Scans for any crashed sessions with dead/stale PIDs.
    */
   public async checkForCrashedSessions(): Promise<CrashedSessionInfo[]> {
-    if (!isTauriEnvironment()) return [];
+    // TASK-210 — web: a stored document with uncheckpointed WAL frames that is
+    // NOT the currently active session is a crash-recovery candidate. Multi-tab
+    // liveness isn't tracked, so a doc actively written by another tab may also
+    // surface here; restoring it then hits a lock conflict (surfaced, not a
+    // silent crash) rather than data loss. Best-effort detection.
+    if (!isTauriEnvironment()) {
+      if (!this.isWebPersistenceActive()) return [];
+      try {
+        const entries = await webDocumentStorage.listDocuments();
+        const crashed: CrashedSessionInfo[] = [];
+        for (const entry of entries) {
+          if (entry.docId === this.currentSessionId) continue;
+          try {
+            const { validFrames } = await webDocumentStorage.readWalFrames(entry.docId);
+            if (validFrames.length === 0) continue;
+            crashed.push({
+              session_id: entry.docId,
+              timestamp: entry.updatedAt,
+              pid: 0,
+              manifest_json: null,
+              has_thumbnail: Boolean(entry.thumbnail && entry.thumbnail.byteLength > 0),
+              thumbnail_data_url: null,
+            });
+          } catch {
+            // unreadable document → skip this candidate
+          }
+        }
+        return crashed;
+      } catch (err) {
+        console.warn('[RecoveryService] Web crashed-session scan failed:', err);
+        return [];
+      }
+    }
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       const sessions = await invoke<CrashedSessionInfo[]>('recovery_check_crashed_sessions');
@@ -814,7 +1027,18 @@ class RecoveryService {
    * Discards an unrecovered crashed session directory.
    */
   public async discardCrashedSession(sessionId: string): Promise<void> {
-    if (!isTauriEnvironment()) return;
+    // TASK-210 — web: discarding recovery reverts the document to its last
+    // checkpoint by truncating the uncheckpointed WAL (the stored document and
+    // its raster snapshot are kept; only the pending replay is dropped).
+    if (!isTauriEnvironment()) {
+      if (!this.isWebPersistenceActive()) return;
+      try {
+        await webDocumentStorage.truncateWal(sessionId);
+      } catch (err) {
+        console.warn('[RecoveryService] Failed to discard crashed session WAL:', err);
+      }
+      return;
+    }
     try {
       const invoke = await this.getInvoke();
       await invoke('recovery_close_session', { sessionId });
@@ -834,8 +1058,27 @@ class RecoveryService {
     if (uniqueIds.length === 0) {
       return { discardedIds: [], failedIds: [] };
     }
+    // TASK-210 — web: discarding reverts each document to its last checkpoint
+    // by truncating its uncheckpointed WAL (stored document + raster kept).
     if (!isTauriEnvironment()) {
-      return { discardedIds: uniqueIds, failedIds: [] };
+      if (!this.isWebPersistenceActive()) {
+        return { discardedIds: uniqueIds, failedIds: [] };
+      }
+      const discardedIds: string[] = [];
+      const failedIds: string[] = [];
+      for (const sessionId of uniqueIds) {
+        try {
+          await webDocumentStorage.truncateWal(sessionId);
+          discardedIds.push(sessionId);
+        } catch (err) {
+          console.warn(
+            `[RecoveryService] Failed to discard crashed session WAL "${sessionId}":`,
+            err
+          );
+          failedIds.push(sessionId);
+        }
+      }
+      return { discardedIds, failedIds };
     }
 
     const discardedIds: string[] = [];
@@ -866,8 +1109,37 @@ class RecoveryService {
    * Loads raw snapshot and parsed WAL entries for replaying a crashed session.
    */
   public async loadSessionData(sessionId: string): Promise<RecoveryReplayData> {
+    // TASK-210 — web: load the manifest + uncheckpointed WAL frames from OPFS
+    // for replay. WAL payloads are deflate-compressed JSON (see logStrokeDelta /
+    // logLayerMutation), so each valid frame is inflated back to its JSON bytes.
+    // `base_snapshot` is null on web: there is no INKG v1 base snapshot — the
+    // raster lives in the `.ink` snapshot file, which the caller hydrates
+    // separately through the engine open path (open_ink_bytes).
     if (!isTauriEnvironment()) {
-      throw new Error('Recovery requires Tauri environment');
+      if (!this.isWebPersistenceActive()) {
+        throw new Error('Recovery requires Tauri or web OPFS persistence');
+      }
+      const loaded = await webDocumentStorage.loadDocument(sessionId);
+      if (!loaded) {
+        throw new Error(`No stored document to recover: ${sessionId}`);
+      }
+      const { validFrames } = await webDocumentStorage.readWalFrames(sessionId);
+      const wal_entries: WalEntryData[] = [];
+      for (const frame of validFrames) {
+        let payload: Uint8Array;
+        try {
+          payload = await inflateAsync(frame.payload);
+        } catch {
+          continue; // corrupted/uninflateable payload → skip this entry
+        }
+        wal_entries.push({ entry_type: frame.entryType, payload });
+      }
+      return {
+        session_id: sessionId,
+        manifest_json: JSON.stringify(loaded.manifest),
+        base_snapshot: null,
+        wal_entries,
+      };
     }
     const { invoke } = await import('@tauri-apps/api/core');
     const raw = await invoke<ArrayBuffer | Uint8Array | RecoveryReplayData>(

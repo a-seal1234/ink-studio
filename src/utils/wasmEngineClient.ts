@@ -33,6 +33,21 @@ export interface InkWasmModule {
     strokeId: string | null,
     bytes: Uint8Array,
   ): unknown;
+  /**
+   * TASK-210 — serialize an open document to `.ink` v2 ZIP bytes. Synchronous
+   * wasm-bindgen call returning a fresh Uint8Array (Vec<u8> conversion).
+   */
+  serialize_ink(docId: string): Uint8Array;
+  /**
+   * TASK-210 — open `.ink` v2 ZIP bytes into the engine. `bytes` is borrowed as
+   * &[u8]; returns the OpenNativeDocumentResult-shaped JSON object.
+   */
+  open_ink_bytes(
+    docId: string,
+    fileName: string,
+    maxHistorySteps: number | null,
+    bytes: Uint8Array,
+  ): unknown;
 }
 
 let mod: InkWasmModule | null = null;
@@ -191,4 +206,50 @@ export async function webIngestDirtyRect(params: {
 export function pushTouchSamplesF32(buf: Float32Array): boolean {
   if (!mod || !initialized) return false;
   return mod.push_touch_samples_f32(buf);
+}
+
+/**
+ * TASK-210 — serialize an open document to `.ink` v2 ZIP bytes (web save path).
+ *
+ * Routes through the dedicated `serialize_ink` wasm binding (not the JSON
+ * dispatch channel) so the multi-MB raster snapshot never round-trips as a JSON
+ * array. Returns a fresh Uint8Array the caller owns; the web storage layer
+ * hands it to the OPFS worker (structured clone) and keeps no lingering copy.
+ */
+export async function webSerializeInk(docId: string): Promise<Uint8Array> {
+  if (!mod || !initialized) {
+    await wasmReady();
+  }
+  if (!mod || !initialized) {
+    throw new Error('ink-wasm engine not initialized (serialize_ink)');
+  }
+  return mod.serialize_ink(docId);
+}
+
+/**
+ * TASK-210 — open `.ink` v2 ZIP bytes into the engine (web open path).
+ *
+ * Routes the raw bytes through the dedicated `open_ink_bytes` binding (borrowed
+ * as &[u8], no JSON bloat). Returns the OpenNativeDocumentResult-shaped object
+ * `{ doc, previewDataUrl, sourceFormat, fileSizeBytes }`. Colliding docIds are
+ * replaced cleanly by the binding.
+ */
+export async function webOpenInkBytes(params: {
+  docId: string;
+  fileName: string;
+  maxHistorySteps?: number | null;
+  bytes: Uint8Array;
+}): Promise<unknown> {
+  if (!mod || !initialized) {
+    await wasmReady();
+  }
+  if (!mod || !initialized) {
+    throw new Error('ink-wasm engine not initialized (open_ink_bytes)');
+  }
+  return mod.open_ink_bytes(
+    params.docId,
+    params.fileName,
+    params.maxHistorySteps ?? null,
+    params.bytes,
+  );
 }

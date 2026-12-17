@@ -62,7 +62,12 @@ export interface OpfsClientLike {
   readPointer(docId: string): Promise<StoragePointer | null>;
   checkpoint(
     docId: string,
-    opts: { manifestBytes: Uint8Array; truncateWal?: boolean }
+    opts: {
+      manifestBytes: Uint8Array;
+      /** TASK-210 — `.ink` raster snapshot riding the same commit point. */
+      snapshotBytes?: Uint8Array | null;
+      truncateWal?: boolean;
+    }
   ): Promise<CheckpointResult>;
   deleteDoc(docId: string): Promise<void>;
   closeDoc(docId: string): Promise<void>;
@@ -237,13 +242,23 @@ export class WorkerOpfsClient implements OpfsClientLike {
 
   async checkpoint(
     docId: string,
-    opts: { manifestBytes: Uint8Array; truncateWal?: boolean }
+    opts: {
+      manifestBytes: Uint8Array;
+      snapshotBytes?: Uint8Array | null;
+      truncateWal?: boolean;
+    }
   ): Promise<CheckpointResult> {
-    const result = (await call('checkpoint', {
+    const payload: Record<string, unknown> = {
       docId,
       manifestBytes: toExactBuffer(opts.manifestBytes),
       truncateWal: opts.truncateWal === true,
-    })) as CheckpointResult;
+    };
+    // TASK-210 — `.ink` raster snapshot rides the same checkpoint RPC. Request-side
+    // buffer → structured clone (caller keeps ownership; no transfer/detach).
+    if (opts.snapshotBytes && opts.snapshotBytes.byteLength > 0) {
+      payload.snapshotBytes = toExactBuffer(opts.snapshotBytes);
+    }
+    const result = (await call('checkpoint', payload)) as CheckpointResult;
     return result;
   }
 
