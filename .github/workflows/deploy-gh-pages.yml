@@ -1,0 +1,88 @@
+name: Deploy Web App to GitHub Pages
+
+# Builds the Ink Studio web/WASM app and deploys it to GitHub Pages under the
+# project subpath /<repo>/ (here /ink-studio/).
+#
+# No coi-serviceworker: GitHub Pages ignores public/_headers, but the engine is
+# single-threaded and does NOT require SharedArrayBuffer / crossOriginIsolated
+# (see public/_headers "SharedArrayBuffer / cross-origin isolation (INTENTIONALLY
+# DISABLED)"). WebGPU works on Pages' real HTTPS without COOP/COEP.
+#
+# simd128 comes from the committed .cargo/config.toml
+# ([target.wasm32-unknown-unknown] rustflags = [... "-C" "target-feature=+simd128" ...]),
+# so `wasm-pack build` picks it up automatically.
+#
+# INK_WEB_BASE defaults to "/" in vite.config.ts, so the Cloudflare Pages build
+# (scripts/build-cloudflare.sh -> npm run build:web) is 100% unchanged; only this
+# workflow sets the subpath base.
+#
+# NOTE: .github/workflows/pages.yml ALSO deploys to GitHub Pages (the "landing
+# page" from ./site, on main pushes / releases). Both target the same Pages URL,
+# so decide which should own the site (e.g. disable pages.yml if the web app
+# should be the Pages content). This workflow fires on wasm-spike pushes;
+# pages.yml fires on main pushes — they only collide on workflow_dispatch/release.
+
+on:
+  push:
+    branches:
+      - wasm-spike
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (wasm32 target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-pack
+        run: |
+          curl -sSf https://rustwasm.github.io/wasm-pack/installer/init.sh | sh -s -- -f
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build WASM engine (ink-wasm, simd128)
+        run: npm run build:wasm:web
+
+      - name: Build web app (GitHub Pages subpath base)
+        env:
+          INK_WEB_TARGET: "1"
+          INK_WEB_BASE: /ink-studio/
+        run: npx vite build
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
