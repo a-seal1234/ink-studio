@@ -100,7 +100,10 @@ jobs:
             done < .github/ci-windows-skip.txt
             echo "Skipping $(( ${#skip_args[@]} / 2 )) tests that need a hardware DX12 GPU"
           fi
-          cargo test --workspace --no-fail-fast -- "${skip_args[@]}" 2>&1 | tee cargo-test.log
+          # ink-wasm-spike is a wasm-only cdylib (crate-type = ["cdylib"], unconditional
+          # wasm_bindgen); its lib/test cannot compile for native targets. Its wasm path
+          # is covered by the build in deploy-gh-pages.yml, so exclude it here.
+          cargo test --workspace --exclude ink-wasm-spike --no-fail-fast -- "${skip_args[@]}" 2>&1 | tee cargo-test.log
 
       # The tests that need a real display server: the Wayland canvas subsurface and the
       # wl_shm presenter under headless Weston, the GTK overlay under Xvfb. They are
