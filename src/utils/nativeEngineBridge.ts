@@ -885,6 +885,52 @@ export function dispatchEyedropperLoupe(detail: EyedropperLoupeEventDetail): voi
 type TauriInvokeFn = typeof import('@tauri-apps/api/core').invoke;
 type TauriListenFn = typeof import('@tauri-apps/api/event').listen;
 
+/**
+ * The Android IPC bridge serializes invoke payloads as JSON — the raw binary
+ * body + custom-header channel only exists on desktop Tauri. Raw-body commands
+ * (`native_engine_open_file_bytes`, `native_engine_ingest_dirty_rect`) therefore
+ * send a JSON envelope on Android hosts; the Rust side decodes `__rawBodyB64`
+ * and reads `__headers` in place of real IPC headers. Desktop/web keep the
+ * zero-copy raw body.
+ */
+export function isAndroidTauriRuntime(): boolean {
+  return typeof navigator !== 'undefined' && /android/i.test(navigator.userAgent);
+}
+
+export function bytesToBase64(bytes: Uint8Array): string {
+  const CHUNK = 0x8000;
+  let out = '';
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    out += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(out);
+}
+
+export function wrapRawBodyForAndroid(
+  raw: (cmd: string, args?: unknown, options?: unknown) => Promise<unknown>
+): (cmd: string, args?: unknown, options?: unknown) => Promise<unknown> {
+  return async (cmd, args, options) => {
+    const isBinary = args instanceof Uint8Array || args instanceof ArrayBuffer;
+    const hasHeaders =
+      !!options &&
+      typeof options === 'object' &&
+      !!(options as { headers?: unknown }).headers;
+    if (isAndroidTauriRuntime() && isBinary && hasHeaders) {
+      const bytes = args instanceof Uint8Array ? args : new Uint8Array(args);
+      const headers = (options as { headers: Record<string, string> }).headers;
+      // The envelope replaces both payload and options — keep the 2-arg call
+      // signature so parity tests observe the same arity as the raw invoke.
+      return raw(cmd, { __rawBodyB64: bytesToBase64(bytes), __headers: headers });
+    }
+    // Preserve the caller's exact arity: forwarding an explicit `undefined`
+    // argument would change observable call signatures in parity tests.
+    if (options === undefined) {
+      return args === undefined ? raw(cmd) : raw(cmd, args);
+    }
+    return raw(cmd, args, options);
+  };
+}
+
 let cachedNativeActive = false;
 let initPromise: Promise<boolean> | null = null;
 const activeListeners = new Set<(active: boolean) => void>();
@@ -906,8 +952,10 @@ async function getTauriInvoke(): Promise<TauriInvokeFn> {
   if (!tauriInvokePromise) {
     tauriInvokePromise = import('@tauri-apps/api/core')
       .then((m) => {
-        cachedTauriInvoke = m.invoke;
-        return m.invoke;
+        cachedTauriInvoke = wrapRawBodyForAndroid(
+          m.invoke as unknown as (cmd: string, args?: unknown, options?: unknown) => Promise<unknown>
+        ) as unknown as TauriInvokeFn;
+        return cachedTauriInvoke;
       })
       .catch((err) => {
         tauriInvokePromise = null;

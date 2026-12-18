@@ -214,14 +214,77 @@ fn percent_decode(input: &str) -> Result<String, String> {
     String::from_utf8(out).map_err(|_| "Header is not valid UTF-8".to_string())
 }
 
-fn header_str(request: &tauri::ipc::Request<'_>, name: &str) -> Result<String, String> {
-    let raw = request
+/// Decode standard base64 (padding and newlines tolerated) into bytes.
+fn b64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let mut table = [0xFFu8; 256];
+    for (i, ch) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        .iter()
+        .enumerate()
+    {
+        table[*ch as usize] = i as u8;
+    }
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut out: Vec<u8> = Vec::with_capacity(input.len() / 4 * 3 + 3);
+    for (i, ch) in input.bytes().enumerate() {
+        if ch == b'=' || ch == b'\n' || ch == b'\r' {
+            continue;
+        }
+        let v = table[ch as usize];
+        if v == 0xFF {
+            return Err(format!("Invalid base64 character at byte {i}"));
+        }
+        acc = (acc << 6) | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// The Android IPC bridge delivers invoke payloads as JSON — the raw binary
+/// body + custom-header channel only exists on desktop Tauri. Raw-body commands
+/// therefore accept a JSON envelope `{ "__rawBodyB64": <base64>, "__headers": {
+/// <name>: <percent-encoded value> } }` produced by the frontend on Android
+/// hosts. Header values use the same percent-encoding as real IPC headers.
+fn ipc_envelope(request: &tauri::ipc::Request<'_>) -> Option<(Vec<u8>, Vec<(String, String)>)> {
+    match request.body() {
+        tauri::ipc::InvokeBody::Json(value) => {
+            let obj = value.as_object()?;
+            let bytes = b64_decode(obj.get("__rawBodyB64")?.as_str()?).ok()?;
+            let mut headers: Vec<(String, String)> = Vec::new();
+            if let Some(map) = obj.get("__headers").and_then(|h| h.as_object()) {
+                for (name, val) in map {
+                    if let Some(s) = val.as_str() {
+                        headers.push((name.clone(), s.to_string()));
+                    }
+                }
+            }
+            Some((bytes, headers))
+        }
+        tauri::ipc::InvokeBody::Raw(_) => None,
+    }
+}
+
+/// Raw (still percent-encoded) value of an IPC header, from the real header map
+/// on desktop or from the JSON envelope on Android.
+fn header_value(request: &tauri::ipc::Request<'_>, name: &str) -> Option<String> {
+    if let Some((_, headers)) = ipc_envelope(request) {
+        return headers.into_iter().find(|(k, _)| k == name).map(|(_, v)| v);
+    }
+    request
         .headers()
         .get(name)
-        .ok_or_else(|| format!("Missing required IPC header: {}", name))?
-        .to_str()
-        .map_err(|_| format!("Invalid ASCII in IPC header: {}", name))?;
-    let decoded = percent_decode(raw)?;
+        .and_then(|h| h.to_str().ok())
+        .map(|s| s.to_string())
+}
+
+fn header_str(request: &tauri::ipc::Request<'_>, name: &str) -> Result<String, String> {
+    let raw =
+        header_value(request, name).ok_or_else(|| format!("Missing required IPC header: {}", name))?;
+    let decoded = percent_decode(&raw)?;
     if decoded.is_empty() || decoded.contains('\0') {
         return Err(format!("Invalid IPC header value: {}", name));
     }
@@ -232,19 +295,15 @@ fn header_parse<T: std::str::FromStr>(
     request: &tauri::ipc::Request<'_>,
     name: &str,
 ) -> Result<T, String> {
-    let raw = request
-        .headers()
-        .get(name)
-        .ok_or_else(|| format!("Missing required IPC header: {}", name))?
-        .to_str()
-        .map_err(|_| format!("Invalid ASCII in IPC header: {}", name))?;
+    let raw =
+        header_value(request, name).ok_or_else(|| format!("Missing required IPC header: {}", name))?;
     raw.parse::<T>()
         .map_err(|_| format!("Failed to parse IPC header: {}", name))
 }
 
 fn header_opt_str(request: &tauri::ipc::Request<'_>, name: &str) -> Option<String> {
-    let raw = request.headers().get(name)?.to_str().ok()?;
-    let decoded = percent_decode(raw).ok()?;
+    let raw = header_value(request, name)?;
+    let decoded = percent_decode(&raw).ok()?;
     if decoded.is_empty() || decoded.contains('\0') {
         return None;
     }
@@ -255,14 +314,40 @@ fn header_opt_parse<T: std::str::FromStr>(
     request: &tauri::ipc::Request<'_>,
     name: &str,
 ) -> Option<T> {
-    let raw = request.headers().get(name)?.to_str().ok()?;
-    raw.parse::<T>().ok()
+    header_value(request, name)?.parse::<T>().ok()
 }
 
-fn raw_body<'a>(request: &'a tauri::ipc::Request<'_>) -> Result<&'a [u8], String> {
+fn raw_body<'a>(
+    request: &'a tauri::ipc::Request<'_>,
+) -> Result<std::borrow::Cow<'a, [u8]>, String> {
     match request.body() {
-        tauri::ipc::InvokeBody::Raw(bytes) => Ok(bytes.as_slice()),
-        tauri::ipc::InvokeBody::Json(_) => Err("Expected raw binary IPC request body".to_string()),
+        tauri::ipc::InvokeBody::Raw(bytes) => Ok(std::borrow::Cow::Borrowed(bytes.as_slice())),
+        tauri::ipc::InvokeBody::Json(_) => {
+            if let Some((bytes, _)) = ipc_envelope(request) {
+                Ok(std::borrow::Cow::Owned(bytes))
+            } else {
+                Err("Expected raw binary IPC request body".to_string())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod raw_body_envelope_tests {
+    use super::{b64_decode, percent_decode};
+
+    #[test]
+    fn b64_decode_matches_known_vectors() {
+        assert_eq!(b64_decode("AQID").unwrap(), vec![1, 2, 3]);
+        assert_eq!(b64_decode("///=").unwrap(), vec![255, 255]);
+        assert!(b64_decode("!!!").is_err());
+        assert_eq!(b64_decode("").unwrap(), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn percent_decode_unchanged() {
+        assert_eq!(percent_decode("a%2Fb").unwrap(), "a/b");
+        assert!(percent_decode("%zz").is_err());
     }
 }
 
@@ -816,7 +901,7 @@ async fn recovery_append_wal_entry(
     let session_id = header_str(&request, "x-session-id")?;
     let entry_type: u8 = header_parse(&request, "x-entry-type")?;
     let payload = raw_body(&request)?;
-    recovery::append_wal_entry(&app, &session_id, entry_type, payload).await
+    recovery::append_wal_entry(&app, &session_id, entry_type, &payload).await
 }
 
 #[tauri::command]
@@ -826,7 +911,7 @@ async fn recovery_checkpoint(
 ) -> Result<(), String> {
     let session_id = header_str(&request, "x-session-id")?;
     let body = raw_body(&request)?;
-    let (manifest_json, base_snapshot, thumbnail_png) = recovery::unpack_checkpoint_payload(body)?;
+    let (manifest_json, base_snapshot, thumbnail_png) = recovery::unpack_checkpoint_payload(&body)?;
     recovery::checkpoint(
         &app,
         &session_id,
@@ -910,7 +995,7 @@ async fn timelapse_write_frame(
         }),
         _ => None,
     };
-    timelapse::write_frame(&app, &session_id, frame_index, &ext, data, meta).await
+    timelapse::write_frame(&app, &session_id, frame_index, &ext, &data, meta).await
 }
 
 #[tauri::command]
@@ -920,7 +1005,7 @@ async fn timelapse_write_frames_batch(
 ) -> Result<usize, String> {
     let session_id = header_str(&request, "x-session-id")?;
     let body = raw_body(&request)?;
-    let entries = timelapse::unpack_frame_batch(body)?;
+    let entries = timelapse::unpack_frame_batch(&body)?;
     timelapse::write_frames_batch(&app, &session_id, entries).await
 }
 
