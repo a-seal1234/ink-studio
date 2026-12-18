@@ -7,6 +7,12 @@ import {
   saveNativeInkDocument,
   syncNativeDocumentMeta,
 } from '../nativeEngineBridge';
+// Web `.ink` serialization (real-device save audit): the engine `serialize_ink`
+// binding produces the SAME `.ink` v2 bytes the native Rust save writes, so web
+// Save As / Save Incremental / .ink export downloads never hit the native-only
+// guard below (and never route through Tauri IPC).
+import { isWebEngineMode } from '../engineTransport';
+import { webSerializeInk } from '../wasmEngineClient';
 import {
   ExportImageOptions,
   ExportImageResult,
@@ -187,6 +193,23 @@ export async function serializeDocument(
     throw new Error(t('Legacy .sora format is read-only. Save as .ink instead.'));
   }
   if (ext === PRIMARY_PROJECT_EXTENSION) {
+    // Web branch: serialize through the engine `serialize_ink` binding — the
+    // same `.ink` v2 byte stream the native Rust save produces — so every web
+    // .ink path (Save As, Save Incremental, .ink export download) yields a real
+    // project file instead of hitting the native-only guard. The native throw
+    // below stays as the Tauri-side guard (native .ink saves go through
+    // `saveNativeInkDocument*` directly, never through this serializer).
+    if (isWebEngineMode()) {
+      if (!data.tabId) {
+        throw new Error('Cannot serialize .ink without an open document.');
+      }
+      const inkBytes = await webSerializeInk(data.tabId);
+      return {
+        data: new Blob([inkBytes as BlobPart], { type: 'application/octet-stream' }),
+        rawBytes: inkBytes,
+        mimeType: 'application/octet-stream',
+      };
+    }
     throw new Error(t('Use native Rust saveNativeInkDocument to save .ink project files.'));
   }
 

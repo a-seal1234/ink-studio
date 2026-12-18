@@ -2445,7 +2445,16 @@ export function useDocumentLifecycle({
       };
 
       // Fast Path A: Direct native Rust `.ink` incremental save in the same folder (zero dialog!)
-      if (isNativeCanvasActive() && preferredExt.toLowerCase() === '.ink' && sourcePath) {
+      // Web never takes this path — there is no native disk path to increment from
+      // (`isRealNativeDiskPath` rejects web placeholder paths), and the native
+      // Rust command has no web backend. Web incremental copies fall through to
+      // Path C (browser `.ink` download via the engine serializer).
+      if (
+        !isWebEngineMode() &&
+        isNativeCanvasActive() &&
+        preferredExt.toLowerCase() === '.ink' &&
+        sourcePath
+      ) {
         uiStoreActions.setLoading(true, t('Saving incremental copy...'));
         await syncNativeDocumentMeta(currentId, {
           name: docData.name,
