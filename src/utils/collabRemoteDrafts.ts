@@ -133,6 +133,8 @@ export class RemoteDraftController {
   private drafts = new Map<string, DraftEntry>();
   /** Brush asset hash -> uploaded native tip key (or in-flight upload). */
   private tipKeys = new Map<string, Promise<string | null>>();
+  /** Finished drafts whose tile handoff is queued: key -> dispose backstop timer. */
+  private handoffBackstops = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(private native: RemoteDraftNative = defaultNative) {}
 
@@ -266,8 +268,46 @@ export class RemoteDraftController {
    * tracking it, and skip a start / chunks that are still waiting for their tip.
    */
   forget(peerId: string | number, strokeId: string): void {
-    const entry = this.drafts.get(this.key(peerId, strokeId));
-    if (entry) this.drop(entry);
+    const key = this.key(peerId, strokeId);
+    const entry = this.drafts.get(key);
+    if (!entry) return;
+    const finished = entry.finished;
+    this.drop(entry);
+    if (!finished) return;
+    // The handoff is queued but not confirmed yet: keep a dispose backstop so a
+    // failed (or hung) tile batch cannot leave the draft on screen forever.
+    this.clearHandoffBackstop(key);
+    this.handoffBackstops.set(
+      key,
+      setTimeout(() => {
+        this.handoffBackstops.delete(key);
+        void entry.ready.then(() => this.native.disposeStroke(entry.peerId, entry.strokeId));
+      }, REMOTE_DRAFT_FINISHED_TIMEOUT_MS)
+    );
+  }
+
+  /** The tile batch carrying this stroke's handoff applied: drop the backstop. */
+  confirmHandoff(peerId: string | number, strokeId: string): void {
+    this.clearHandoffBackstop(this.key(peerId, strokeId));
+  }
+
+  /** The tile batch failed: dispose now instead of waiting for the backstop. */
+  disposeFailedHandoff(peerId: string | number, strokeId: string): void {
+    this.clearHandoffBackstop(this.key(peerId, strokeId));
+    void this.native.disposeStroke(String(peerId), strokeId);
+  }
+
+  private clearHandoffBackstop(key: string): void {
+    const timer = this.handoffBackstops.get(key);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.handoffBackstops.delete(key);
+    }
+  }
+
+  /** Pending post-handoff dispose backstops (tests / diagnostics). */
+  get handoffBackstopCount(): number {
+    return this.handoffBackstops.size;
   }
 
   disposeStroke(peerId: string | number, strokeId: string): void {
@@ -301,6 +341,8 @@ export class RemoteDraftController {
 
   /** Document replaced (sync) or session ended: every draft goes. */
   clearAll(): void {
+    for (const timer of this.handoffBackstops.values()) clearTimeout(timer);
+    this.handoffBackstops.clear();
     const pending: Promise<void>[] = [];
     for (const entry of [...this.drafts.values()]) {
       this.drop(entry);
@@ -332,7 +374,8 @@ export class NativeTileApplyPipeline {
   constructor(
     private apply: NativeTileApplyFn,
     private onError: (err: unknown) => void = (err) =>
-      console.error('[Multiplayer] Failed to apply remote tile batch:', err)
+      console.error('[Multiplayer] Failed to apply remote tile batch:', err),
+    private drafts: RemoteDraftController = remoteDraftController
   ) {}
 
   get pendingTileCount(): number {
@@ -373,7 +416,19 @@ export class NativeTileApplyPipeline {
       p = Promise.reject(err);
     }
     void p
-      .catch((err) => this.onError(err))
+      .then(() => {
+        for (const [peerId, strokeId] of disposeStrokes) {
+          this.drafts.confirmHandoff(peerId, strokeId);
+        }
+      })
+      .catch((err) => {
+        this.onError(err);
+        // Drafts were forgotten optimistically when the handoff was queued; if
+        // the batch never lands they would stay on screen, so dispose them now.
+        for (const [peerId, strokeId] of disposeStrokes) {
+          this.drafts.disposeFailedHandoff(peerId, strokeId);
+        }
+      })
       .finally(() => {
         this.inFlight = false;
         this.pump();
