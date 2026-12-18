@@ -53,6 +53,7 @@ import {
   registerRemoteBrushAsset,
 } from '../utils/brushAssetSync';
 import { serializeLayerForWire } from '../utils/collabSyncUtils';
+import { shouldHostAnswerDocSyncRequest } from '../utils/collabResync';
 import {
   normalizeRole,
   peerIdEquals,
@@ -964,6 +965,50 @@ export function useMultiplayer({
     []
   );
 
+  // Host: stream a full DOC_SYNC_RESPONSE snapshot (layers + paced tiles + masks).
+  // Shared by JOIN_REQUEST and the DOC_SYNC_REQUEST fallback so a guest asking for
+  // a full resync after op-log eviction is answered instead of silently dropped.
+  const streamFullSnapshotToPeer = useCallback(
+    (
+      targetPeerId: string | number,
+      effectiveLayers: LayerItem[],
+      assignedLayerId: string | undefined,
+      isReconnect: boolean
+    ) => {
+      const roomName = hostInfoRef.current?.roomName || 'Studio';
+      const wireAnim = animationTimelineRef.current
+        ? { ...animationTimelineRef.current, isPlaying: false }
+        : null;
+      multiplayerService.sendMessage({
+        type: 'DOC_SYNC_RESPONSE',
+        targetPeerId,
+        roomName,
+        assignedLayerId,
+        dimensions: dimensionsRef.current,
+        colorMode: colorModeRef.current,
+        layers: effectiveLayers.map(serializeLayerForWire),
+        perspectiveRuler: perspectiveRulerRef.current,
+        straightRuler: straightRulerRef.current,
+        animationTimeline: wireAnim,
+        isReconnect,
+      });
+
+      const maskedLayers = effectiveLayers.filter((l) => Boolean(l.hasMask || l.maskCanvas));
+      let pendingSnapshotStreams = 1 + maskedLayers.length;
+      const markSnapshotStreamDone = () => {
+        pendingSnapshotStreams -= 1;
+        if (pendingSnapshotStreams === 0) {
+          multiplayerService.finishPeerSnapshot(targetPeerId);
+        }
+      };
+      streamTilesPaced(effectiveLayers, targetPeerId, markSnapshotStreamDone);
+      for (const layer of maskedLayers) {
+        multiplayerService.sendNativeLayerMask(layer.id, targetPeerId, markSnapshotStreamDone);
+      }
+    },
+    [streamTilesPaced]
+  );
+
   // Auto-reconnect scheduler with exponential backoff and missed seq/tile catch-up
   const scheduleReconnectRef = useRef<(immediate?: boolean) => void>(() => {});
   const scheduleReconnect = useCallback(
@@ -1459,41 +1504,12 @@ export function useMultiplayer({
               // Keep room-wide brush asset & tile dedupe caches intact for existing peers;
               // targeted snapshot streaming below passes `guestPeer.id` explicitly, and
               // newcomers fetch missing brush textures on demand via BRUSH_ASSET_REQUEST.
-              const wireLayers = effectiveLayers.map(serializeLayerForWire);
-              const wireAnim = animationTimelineRef.current
-                ? { ...animationTimelineRef.current, isPlaying: false }
-                : null;
-              multiplayerService.sendMessage({
-                type: 'DOC_SYNC_RESPONSE',
-                targetPeerId: guestPeer.id,
-                roomName,
+              streamFullSnapshotToPeer(
+                guestPeer.id,
+                effectiveLayers,
                 assignedLayerId,
-                dimensions: dimensionsRef.current,
-                colorMode: colorModeRef.current,
-                layers: wireLayers,
-                perspectiveRuler: perspectiveRulerRef.current,
-                straightRuler: straightRulerRef.current,
-                animationTimeline: wireAnim,
-              });
-
-              const maskedLayers = effectiveLayers.filter((l) => Boolean(l.hasMask || l.maskCanvas));
-              let pendingSnapshotStreams = 1 + maskedLayers.length;
-              const markSnapshotStreamDone = () => {
-                pendingSnapshotStreams -= 1;
-                if (pendingSnapshotStreams === 0) {
-                  multiplayerService.finishPeerSnapshot(guestPeer.id);
-                }
-              };
-
-              streamTilesPaced(effectiveLayers, guestPeer.id, markSnapshotStreamDone);
-
-              for (const layer of maskedLayers) {
-                multiplayerService.sendNativeLayerMask(
-                  layer.id,
-                  guestPeer.id,
-                  markSnapshotStreamDone
-                );
-              }
+                Boolean(msg.isReconnect)
+              );
             }
 
             multiplayerService.sendMessage({
@@ -1504,6 +1520,32 @@ export function useMultiplayer({
           break;
         }
 
+        case 'DOC_SYNC_REQUEST': {
+          // Host fallback for a request the hub could not serve from its op-log
+          // window (or a full, no-sinceSeq audit request). The hub forwards these
+          // to the host only when it did NOT replay incrementally, so this never
+          // double-serves. Without it the guest's self-heal retries go unanswered.
+          const requesterId =
+            msg.senderId !== undefined && msg.senderId !== null ? String(msg.senderId) : null;
+          if (!requesterId) break;
+          if (
+            !shouldHostAnswerDocSyncRequest({
+              isHost: isHostRef.current,
+              requesterId,
+              sinceSeq: typeof msg.sinceSeq === 'number' ? msg.sinceSeq : undefined,
+              canIncrementalCatchUp: (seq) => multiplayerService.canIncrementalCatchUp(seq),
+            })
+          ) {
+            break;
+          }
+          const effectiveLayers = layersRef.current;
+          const assignedLayerId = effectiveLayers.find((l) => l.id === `layer-${requesterId}-1`)?.id;
+          multiplayerService.beginPeerSnapshot(requesterId);
+          // A resync must preserve the guest's document id, active layer and viewport.
+          streamFullSnapshotToPeer(requesterId, effectiveLayers, assignedLayerId, true);
+          break;
+        }
+
         case 'JOIN_ACCEPTED': {
           const accMsg = msg as JoinAcceptedMessage;
           if (accMsg.targetPeerId && !peerIdEquals(accMsg.targetPeerId, myPeerRef.current.id)) {
@@ -1511,7 +1553,6 @@ export function useMultiplayer({
           }
 
           const wasReconnect = Boolean(accMsg.isReconnect || pendingReconnectCatchUpRef.current);
-          pendingReconnectCatchUpRef.current = false;
 
           if (accMsg.assignedRole && !isHostRef.current) {
             applyLocalRole(normalizeRole(accMsg.assignedRole, false));
@@ -1941,7 +1982,7 @@ export function useMultiplayer({
           if (msg.targetPeerId && !peerIdEquals(msg.targetPeerId, myPeerRef.current.id)) {
             return;
           }
-          const isReconnectSync = pendingReconnectCatchUpRef.current;
+          const isReconnectSync = Boolean(msg.isReconnect || pendingReconnectCatchUpRef.current);
           pendingReconnectCatchUpRef.current = false;
 
           const snapSeq = typeof msg.seq === 'number' ? msg.seq : 0;

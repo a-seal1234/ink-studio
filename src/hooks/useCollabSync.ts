@@ -32,6 +32,7 @@ import {
   serializeLayerForWire,
   serializeLayersForWireCached,
 } from '../utils/collabSyncUtils';
+import { resolveCollabDocumentId } from '../utils/collabResync';
 import {
   canDeleteLayer,
   canEditLayer,
@@ -61,6 +62,7 @@ import {
   NativeCollabLocalPixelsEvent,
   NativeVectorStrokePath,
   clearNativeLayer,
+  closeNativeDocument,
   runSerializedNativeCollabOp,
   nativeRasterizeVectorLayer,
   setNativeCollabPointsEnabled,
@@ -695,10 +697,7 @@ export function useCollabSync({
       activeRemoteStrokesRef.current.clear();
       remoteDraftController.clearAll();
       const existingActiveDocId = useDocumentStore.getState().activeDocumentId;
-      const newDocId =
-        isReconnect && existingActiveDocId && existingActiveDocId.startsWith('doc-collab-')
-          ? existingActiveDocId
-          : `doc-collab-${Date.now()}`;
+      const newDocId = resolveCollabDocumentId(isReconnect, existingActiveDocId);
       const effectiveAssignedId = assignedLayerId || pendingAssignedLayerIdRef.current;
       pendingAssignedLayerIdRef.current = undefined;
 
@@ -746,6 +745,16 @@ export function useCollabSync({
       };
       documentStoreActions.setDocuments([newDoc]);
       documentStoreActions.setActiveDocumentId(newDocId);
+      // Full re-sync replaced a previous collab document: release it after the
+      // new document/layer sync op (same FIFO) so reconnect churn cannot leak
+      // native documents / GPU tiles. Never close the doc we just synced.
+      if (
+        existingActiveDocId &&
+        existingActiveDocId !== newDocId &&
+        existingActiveDocId.startsWith('doc-collab-')
+      ) {
+        void runSerializedNativeCollabOp(() => closeNativeDocument(existingActiveDocId));
+      }
       documentStoreActions.setDocumentName(tabName);
       documentStoreActions.setPerspectiveRuler(syncPerspectiveRuler, { recordHistory: false });
       documentStoreActions.setStraightRuler(syncStraightRuler, { recordHistory: false });

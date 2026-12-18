@@ -528,6 +528,8 @@ export interface DocSyncResponseMessage extends BaseMultiplayerMessage {
   perspectiveRuler?: PerspectiveRuler | null;
   straightRuler?: StraightRuler | null;
   animationTimeline?: AnimationTimeline | null;
+  /** True when this snapshot answers a reconnect / resync, not a first join. */
+  isReconnect?: boolean;
 }
 
 export interface CanvasPingMessage extends BaseMultiplayerMessage {
