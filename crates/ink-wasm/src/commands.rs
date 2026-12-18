@@ -498,6 +498,13 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
             let default_tone = f32_arg(&args, "defaultToneFrequency", 0.0);
             let color_mode: ink_engine::document::types::CanvasColorMode =
                 typed_arg(&args, "colorMode")?.unwrap_or_default();
+            // The bridge sends `canvasTexture` (camelCase CanvasTextureSettings) —
+            // honor it at creation time so new canvases keep the selected surface
+            // texture. The wasm build previously dropped this argument, leaving
+            // web/GH Pages canvases without their background paper texture.
+            // Sanitization happens inside `Document::new_blank_with_texture`.
+            let canvas_texture: Option<ink_engine::document::types::CanvasTextureConfig> =
+                typed_arg(&args, "canvasTexture")?;
             let snap = {
                 let docs = app.handle.documents();
                 let mut mgr = docs.write();
@@ -513,7 +520,7 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
                     color_mode,
                     &background_hex,
                     default_tone,
-                    None,
+                    canvas_texture,
                 );
                 let _ = mgr.enforce_memory_budget();
                 snap
