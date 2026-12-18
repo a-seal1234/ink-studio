@@ -1927,29 +1927,14 @@ pub async fn native_collab_apply_tile_delta(
     app: tauri::AppHandle,
     request: tauri::ipc::Request<'_>,
 ) -> Result<AppliedTileDeltaInfo, String> {
-    let doc_id_hdr = request
-        .headers()
-        .get("x-doc-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| crate::percent_decode(s).ok())
-        .filter(|s| !s.is_empty());
-    let layer_id = request
-        .headers()
-        .get("x-layer-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| crate::percent_decode(s).ok())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Missing x-layer-id header".to_string())?;
-    let bump_epoch = request
-        .headers()
-        .get("x-bump-epoch")
-        .and_then(|v| v.to_str().ok())
+    // Android delivers raw-body invokes as a JSON envelope; the crate-root
+    // helpers accept both the real IPC headers/body and that envelope.
+    let doc_id_hdr = crate::header_opt_str(&request, "x-doc-id").filter(|s| !s.is_empty());
+    let layer_id = crate::header_str(&request, "x-layer-id")?;
+    let bump_epoch = crate::header_value(&request, "x-bump-epoch")
         .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
         .unwrap_or(true);
-    let body = match request.body() {
-        tauri::ipc::InvokeBody::Raw(bytes) => bytes.to_vec(),
-        _ => return Err("Expected raw binary tile delta body".to_string()),
-    };
+    let body = crate::raw_body(&request)?.into_owned();
 
     tauri::async_runtime::spawn_blocking(move || -> Result<AppliedTileDeltaInfo, String> {
         let did = resolve_doc_id(doc_id_hdr.as_deref())?;
@@ -1992,29 +1977,16 @@ pub async fn native_collab_apply_tile_deltas(
     app: tauri::AppHandle,
     request: tauri::ipc::Request<'_>,
 ) -> Result<u32, String> {
-    let doc_id_hdr = request
-        .headers()
-        .get("x-doc-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| crate::percent_decode(s).ok())
-        .filter(|s| !s.is_empty());
-    let bump_epoch = request
-        .headers()
-        .get("x-bump-epoch")
-        .and_then(|v| v.to_str().ok())
+    // Android delivers raw-body invokes as a JSON envelope; the crate-root
+    // helpers accept both the real IPC headers/body and that envelope.
+    let doc_id_hdr = crate::header_opt_str(&request, "x-doc-id").filter(|s| !s.is_empty());
+    let bump_epoch = crate::header_value(&request, "x-bump-epoch")
         .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
         .unwrap_or(true);
-    let mut dispose_strokes: Vec<(String, String)> = request
-        .headers()
-        .get("x-dispose-strokes")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| crate::percent_decode(s).ok())
+    let mut dispose_strokes: Vec<(String, String)> = crate::header_opt_str(&request, "x-dispose-strokes")
         .and_then(|s| serde_json::from_str::<Vec<(String, String)>>(&s).ok())
         .unwrap_or_default();
-    let body = match request.body() {
-        tauri::ipc::InvokeBody::Raw(bytes) => bytes.to_vec(),
-        _ => return Err("Expected raw binary tile delta batch body".to_string()),
-    };
+    let body = crate::raw_body(&request)?.into_owned();
 
     tauri::async_runtime::spawn_blocking(move || -> Result<u32, String> {
         let entries = parse_tile_delta_batch(&body)?;
@@ -2126,23 +2098,11 @@ pub async fn native_collab_apply_mask(
     app: tauri::AppHandle,
     request: tauri::ipc::Request<'_>,
 ) -> Result<(), String> {
-    let doc_id_hdr = request
-        .headers()
-        .get("x-doc-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| crate::percent_decode(s).ok())
-        .filter(|s| !s.is_empty());
-    let layer_id = request
-        .headers()
-        .get("x-layer-id")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| crate::percent_decode(s).ok())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Missing x-layer-id header".to_string())?;
-    let body = match request.body() {
-        tauri::ipc::InvokeBody::Raw(bytes) => bytes.to_vec(),
-        _ => return Err("Expected raw binary layer mask body".to_string()),
-    };
+    // Android delivers raw-body invokes as a JSON envelope; the crate-root
+    // helpers accept both the real IPC headers/body and that envelope.
+    let doc_id_hdr = crate::header_opt_str(&request, "x-doc-id").filter(|s| !s.is_empty());
+    let layer_id = crate::header_str(&request, "x-layer-id")?;
+    let body = crate::raw_body(&request)?.into_owned();
 
     tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
         let did = resolve_doc_id(doc_id_hdr.as_deref())?;
