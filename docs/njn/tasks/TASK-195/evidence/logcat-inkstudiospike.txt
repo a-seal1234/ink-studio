@@ -1,0 +1,18 @@
+--------- beginning of main
+12-13 17:13:42.577  3413  3413 I InkStudioSpike: Activity created (fullscreen SurfaceView); Vulkan feature req in manifest
+12-13 17:13:42.796  3413  3413 I InkStudioSpike: host: engine spawned gen+1 adapter='Adreno (TM) 825' backend='Vulkan' present='Fifo' composition='Android Surface (Vulkan)' 3200x2136
+12-13 17:13:42.796  3413  3413 I InkStudioSpike: nativeInit 3200x2136 -> probe rc=0 [host: engine spawned gen+1 adapter='Adreno (TM) 825' backend='Vulkan' present='Fifo' composition='Android Surface (Vulkan)' 3200x2136 ptr=0 stylus=0 last=[] gen=1]
+12-13 17:13:42.796  3413  3413 I InkStudioSpike: surfaceCreated 3200x2136 -> probe rc=0 [host: engine spawned gen+1 adapter='Adreno (TM) 825' backend='Vulkan' present='Fifo' composition='Android Surface (Vulkan)' 3200x2136 ptr=0 stylus=0 last=[] gen=1]
+12-13 17:13:42.800  3413  3413 I InkStudioSpike: host: surfaceChanged -> SetViewport 3200x2136
+12-13 17:13:42.800  3413  3413 I InkStudioSpike: surfaceChanged 3200x2136 -> surfaceChanged 3200x2136 [host: surfaceChanged 3200x2136 ptr=0 stylus=0 last=[] gen=1]
+12-13 17:13:49.888  3413  3413 I InkStudioSpike: host: surface detached (engine parked, document kept)
+12-13 17:13:49.888  3413  3413 I InkStudioSpike: detached (engine parked rc=0)
+12-13 17:13:49.888  3413  3413 I InkStudioSpike: surfaceDestroyed -> detached (engine parked rc=0)
+12-13 17:13:53.758  3413  3413 I InkStudioSpike: host: surface re-attached gen=2 3200x2136
+12-13 17:13:53.758  3413  3413 I InkStudioSpike: nativeInit 3200x2136 -> probe rc=0 [host: surface re-attached gen=2 3200x2136 ptr=259 stylus=259 last=[act=1 id=0 tool=2 (2600,1500) p=0.000 tilt=0.00 phase=3 et=423719914] gen=2]
+12-13 17:13:53.758  3413  3413 I InkStudioSpike: surfaceCreated 3200x2136 -> probe rc=0 [host: surface re-attached gen=2 3200x2136 ptr=259 stylus=259 last=[act=1 id=0 tool=2 (2600,1500) p=0.000 tilt=0.00 phase=3 et=423719914] gen=2]
+12-13 17:13:53.759  3413  3413 I InkStudioSpike: host: surfaceChanged -> SetViewport 3200x2136
+12-13 17:13:53.759  3413  3413 I InkStudioSpike: surfaceChanged 3200x2136 -> surfaceChanged 3200x2136 [host: surfaceChanged 3200x2136 ptr=259 stylus=259 last=[act=1 id=0 tool=2 (2600,1500) p=0.000 tilt=0.00 phase=3 et=423719914] gen=2]
+12-13 17:14:20.155  3413  3413 I InkStudioSpike: host: surface detached (engine parked, document kept)
+12-13 17:14:20.155  3413  3413 I InkStudioSpike: detached (engine parked rc=0)
+12-13 17:14:20.155  3413  3413 I InkStudioSpike: surfaceDestroyed -> detached (engine parked rc=0)

@@ -1,0 +1,7 @@
+--------- beginning of main
+12-13 16:38:42.942 17204 17204 I InkStudioSpike: Activity created (fullscreen SurfaceView); Vulkan feature req in manifest
+12-13 16:38:43.162 17204 17204 I InkStudioSpike: host: engine spawned gen+1 adapter='Adreno (TM) 825' backend='Vulkan' present='Fifo' composition='Android Surface (Vulkan)' 3200x2136
+12-13 16:38:43.162 17204 17204 I InkStudioSpike: nativeInit 3200x2136 -> probe rc=0 [host: engine spawned gen+1 adapter='Adreno (TM) 825' backend='Vulkan' present='Fifo' composition='Android Surface (Vulkan)' 3200x2136 ptr=0 stylus=0 last=[] gen=1]
+12-13 16:38:43.162 17204 17204 I InkStudioSpike: surfaceCreated 3200x2136 -> probe rc=0 [host: engine spawned gen+1 adapter='Adreno (TM) 825' backend='Vulkan' present='Fifo' composition='Android Surface (Vulkan)' 3200x2136 ptr=0 stylus=0 last=[] gen=1]
+12-13 16:38:43.167 17204 17204 I InkStudioSpike: host: surfaceChanged -> SetViewport 3200x2136
+12-13 16:38:43.167 17204 17204 I InkStudioSpike: surfaceChanged 3200x2136 -> surfaceChanged 3200x2136 [host: surfaceChanged 3200x2136 ptr=0 stylus=0 last=[] gen=1]

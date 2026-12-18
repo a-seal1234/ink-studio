@@ -1,7 +1,7 @@
 name: Deploy Web App to GitHub Pages
 
 # Builds the Ink Studio web/WASM app and deploys it to GitHub Pages under the
-# project subpath /<repo>/ (here /ink-studio/).
+# project subpath /<repo>/ (here /not-just-note-ink/).
 #
 # No coi-serviceworker: GitHub Pages ignores public/_headers, but the engine is
 # single-threaded and does NOT require SharedArrayBuffer / crossOriginIsolated
@@ -16,16 +16,14 @@ name: Deploy Web App to GitHub Pages
 # (scripts/build-cloudflare.sh -> npm run build:web) is 100% unchanged; only this
 # workflow sets the subpath base.
 #
-# NOTE: .github/workflows/pages.yml ALSO deploys to GitHub Pages (the "landing
-# page" from ./site, on main pushes / releases). Both target the same Pages URL,
-# so decide which should own the site (e.g. disable pages.yml if the web app
-# should be the Pages content). This workflow fires on wasm-spike pushes;
-# pages.yml fires on main pushes — they only collide on workflow_dispatch/release.
+# NOTE: the legacy landing-page workflow (.github/workflows/pages.yml, ./site)
+# was deleted in the 2026-12-18 repo reorg so this workflow solely owns the
+# Pages site; it fires on main pushes (the default branch).
 
 on:
   push:
     branches:
-      - wasm-spike
+      - main
   workflow_dispatch:
 
 permissions:
@@ -72,7 +70,7 @@ jobs:
       - name: Build web app (GitHub Pages subpath base)
         env:
           INK_WEB_TARGET: "1"
-          INK_WEB_BASE: /ink-studio/
+          INK_WEB_BASE: /not-just-note-ink/
         run: npx vite build
 
       - name: Setup Pages
