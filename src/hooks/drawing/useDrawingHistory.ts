@@ -166,6 +166,8 @@ export interface UseDrawingHistoryResult {
   selectiveRedo: (
     peerIdToRedo?: string | number
   ) => Promise<SelectiveUndoResult | null>;
+  /** False on runtimes where the native selective undo/redo command is a stub (web/wasm). */
+  selectiveUndoSupported: boolean;
   clearCanvas: () => void;
   resetHistory: (targetDocumentId?: string) => void;
 }
@@ -772,6 +774,10 @@ export function useDrawingHistory({
     lastStrokeEndRef,
   ]);
 
+  // Capability, not a null probe: wasm stubs selective undo/redo to null, and null is also
+  // the docGen guard-failure result above -- callers must branch on this before calling.
+  const selectiveUndoSupported = isTauriDesktopRuntime();
+
   return {
     activeSessionIdRef,
     historyList,
@@ -786,6 +792,7 @@ export function useDrawingHistory({
     redo,
     selectiveUndo,
     selectiveRedo,
+    selectiveUndoSupported,
     clearCanvas,
     resetHistory,
   };

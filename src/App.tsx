@@ -41,6 +41,7 @@ import {
   syncNativeDocumentMeta,
   updateNativeLayer,
 } from './utils/nativeEngineBridge';
+import { runConnectedHistoryStep } from './utils/collabHistoryMode';
 import { multiplayerService } from './services/multiplayerService';
 import { recoveryService } from './services/recoveryService';
 import { updaterService } from './services/updaterService';
@@ -953,24 +954,26 @@ export function App() {
       selectionTools.handleCancelTransform();
       return;
     }
-    if (collab.isConnected && collab.myPeer.id) {
-      void drawing.selectiveUndo('local').then((undone) => {
-        if (!undone) return;
-        if (undone.conflictNotice) {
-          showToast(undone.conflictNotice);
+    void runConnectedHistoryStep({
+      collabConnected: collab.isConnected,
+      hasPeer: Boolean(collab.myPeer.id),
+      selectiveSupported: drawing.selectiveUndoSupported,
+      selective: () => drawing.selectiveUndo('local'),
+      plain: () => drawing.undo(),
+    }).then((undone) => {
+      if (!undone) return;
+      if (undone.conflictNotice) {
+        showToast(undone.conflictNotice);
+      }
+      if (!multiplayerService.isConnected() || undone.syncedRemotely) return;
+      if (undone.changedLayerIds && undone.changedLayerIds.length > 0) {
+        for (const lid of undone.changedLayerIds) {
+          multiplayerService.streamNativeLayerTiles(lid);
         }
-        if (!multiplayerService.isConnected() || undone.syncedRemotely) return;
-        if (undone.changedLayerIds && undone.changedLayerIds.length > 0) {
-          for (const lid of undone.changedLayerIds) {
-            multiplayerService.streamNativeLayerTiles(lid);
-          }
-        } else if (undone.strokeId) {
-          multiplayerService.sendSelectiveUndo(undone.strokeId);
-        }
-      });
-    } else {
-      drawing.undo();
-    }
+      } else if (undone.strokeId) {
+        multiplayerService.sendSelectiveUndo(undone.strokeId);
+      }
+    });
   }, [collab.isConnected, collab.isReconnecting, collab.myPeer.id, collab.myRole, drawing, selectionTools, showToast]);
 
   const handleRedo = useCallback(() => {
@@ -987,22 +990,24 @@ export function App() {
         return;
       }
     }
-    if (collab.isConnected && collab.myPeer.id) {
-      void drawing.selectiveRedo('local').then((redone) => {
-        if (!redone) return;
-        if (redone.conflictNotice) {
-          showToast(redone.conflictNotice);
+    void runConnectedHistoryStep({
+      collabConnected: collab.isConnected,
+      hasPeer: Boolean(collab.myPeer.id),
+      selectiveSupported: drawing.selectiveUndoSupported,
+      selective: () => drawing.selectiveRedo('local'),
+      plain: () => drawing.redo(),
+    }).then((redone) => {
+      if (!redone) return;
+      if (redone.conflictNotice) {
+        showToast(redone.conflictNotice);
+      }
+      if (!multiplayerService.isConnected() || redone.syncedRemotely) return;
+      if (redone.changedLayerIds && redone.changedLayerIds.length > 0) {
+        for (const lid of redone.changedLayerIds) {
+          multiplayerService.streamNativeLayerTiles(lid);
         }
-        if (!multiplayerService.isConnected() || redone.syncedRemotely) return;
-        if (redone.changedLayerIds && redone.changedLayerIds.length > 0) {
-          for (const lid of redone.changedLayerIds) {
-            multiplayerService.streamNativeLayerTiles(lid);
-          }
-        }
-      });
-    } else {
-      drawing.redo();
-    }
+      }
+    });
   }, [collab.isConnected, collab.isReconnecting, collab.myPeer.id, collab.myRole, drawing, showToast]);
 
   const getCanvasCoords = useCallback(

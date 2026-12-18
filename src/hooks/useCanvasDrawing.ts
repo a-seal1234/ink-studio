@@ -196,6 +196,7 @@ export function useCanvasDrawing({
     resetHistory: history.resetHistory,
     selectiveUndo: history.selectiveUndo,
     selectiveRedo: history.selectiveRedo,
+    selectiveUndoSupported: history.selectiveUndoSupported,
     quickShapePreview,
     cursorPos: null as { x: number; y: number } | null,
     currentPressure: 0,
