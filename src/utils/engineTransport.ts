@@ -152,17 +152,50 @@ export function webEngineReadyState(): Promise<boolean> {
 // ---------------------------------------------------------------------------
 
 /**
- * Tauri `invoke` stand-in: `(cmd, args?) => Promise<T>`.
- * `native_engine_*` → WASM dispatch; everything else → safe stub value.
+ * Tauri `invoke` stand-in: `(cmd, args?, options?) => Promise<T>`.
+ * `native_engine_*` and `native_collab_*` → WASM dispatch; everything else → safe stub value.
  */
-export async function webInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-  if (!cmd.startsWith('native_engine_')) {
+export async function webInvoke<T>(
+  cmd: string,
+  args?: unknown,
+  options?: { headers?: Record<string, string> },
+): Promise<T> {
+  if (!isWasmRoutedCommand(cmd)) {
     return stubForNonEngineCommand(cmd) as T;
   }
   if (!isWasmInitialized()) {
     await wasmReady();
   }
-  return dispatchWasm(cmd, args ?? {}) as Promise<T>;
+  return dispatchWasm(cmd, buildWebCommandArgs(args, options?.headers)) as Promise<T>;
+}
+
+/** Commands the web transport forwards into `ink-wasm` instead of stubbing. */
+export function isWasmRoutedCommand(cmd: string): boolean {
+  return cmd.startsWith('native_engine_') || cmd.startsWith('native_collab_');
+}
+
+/**
+ * Shapes an invoke payload for the wasm JSON boundary. Tauri's raw-body IPC
+ * channel (binary body + custom headers) has no JSON equivalent, so it travels
+ * as `{ __rawBody: number[], __headers }` -- the same envelope the Android IPC
+ * wrapper uses (`nativeEngineBridge.wrapRawBodyForAndroid`). `ink-wasm`'s
+ * collab arms decode it back (`crates/ink-wasm/src/commands.rs`).
+ */
+export function buildWebCommandArgs(
+  args?: unknown,
+  headers?: Record<string, string>,
+): Record<string, unknown> {
+  let payload: Record<string, unknown>;
+  if (args instanceof Uint8Array || args instanceof ArrayBuffer) {
+    const bytes = args instanceof Uint8Array ? args : new Uint8Array(args);
+    payload = { __rawBody: Array.from(bytes) };
+  } else if (args && typeof args === 'object') {
+    payload = { ...(args as Record<string, unknown>) };
+  } else {
+    payload = {};
+  }
+  if (headers) payload.__headers = headers;
+  return payload;
 }
 
 /**

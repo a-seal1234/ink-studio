@@ -4501,7 +4501,7 @@ export async function nativeCollabEncodeTiles(
   docId?: string | null,
   captureId?: number | null
 ): Promise<Uint8Array[]> {
-  if (!isTauriDesktopRuntime()) return [];
+  if (!isTauriDesktopRuntime() && !isWebEngineMode()) return [];
   const invoke = await getTauriInvoke();
   const raw = await invoke<ArrayBuffer>('native_collab_encode_tiles', {
     docId: docId ?? null,
@@ -4531,7 +4531,7 @@ export async function nativeCollabApplyTileDelta(
   bumpEpoch: boolean = true,
   docId?: string | null
 ): Promise<{ layerId: string; tx: number; ty: number; codec: number; cleared: boolean } | null> {
-  if (!isTauriDesktopRuntime()) return null;
+  if (!isTauriDesktopRuntime() && !isWebEngineMode()) return null;
   const invoke = await getTauriInvoke();
   const payload =
     packet.byteOffset === 0 && packet.byteLength === packet.buffer.byteLength
@@ -4560,7 +4560,7 @@ export async function nativeCollabApplyTileDeltas(
   disposeStrokes?: ReadonlyArray<readonly [string, string]> | null
 ): Promise<number> {
   const hasDisposals = !!disposeStrokes && disposeStrokes.length > 0;
-  if (!isTauriDesktopRuntime() || (entries.length === 0 && !hasDisposals)) return 0;
+  if ((!isTauriDesktopRuntime() && !isWebEngineMode()) || (entries.length === 0 && !hasDisposals)) return 0;
   const encoded: Uint8Array[] = new Array(entries.length);
   let total = 4;
   for (let i = 0; i < entries.length; i++) {
@@ -4600,7 +4600,7 @@ export async function nativeCollabEncodeMask(
   layerId: string,
   docId?: string | null
 ): Promise<Uint8Array | null> {
-  if (!isTauriDesktopRuntime()) return null;
+  if (!isTauriDesktopRuntime() && !isWebEngineMode()) return null;
   const invoke = await getTauriInvoke();
   const raw = await invoke<ArrayBuffer>('native_collab_encode_mask', {
     docId: docId ?? null,
@@ -4614,7 +4614,7 @@ export async function nativeCollabApplyMask(
   packet: Uint8Array,
   docId?: string | null
 ): Promise<void> {
-  if (!isTauriDesktopRuntime()) return;
+  if (!isTauriDesktopRuntime() && !isWebEngineMode()) return;
   const invoke = await getTauriInvoke();
   const payload =
     packet.byteOffset === 0 && packet.byteLength === packet.buffer.byteLength
@@ -4628,7 +4628,7 @@ export async function nativeCollabApplyMask(
 }
 
 export async function nativeCollabChecksum(docId?: string | null): Promise<string | null> {
-  if (!isTauriDesktopRuntime()) return null;
+  if (!isTauriDesktopRuntime() && !isWebEngineMode()) return null;
   return invokeNative<string>('native_collab_checksum', { docId: docId ?? null });
 }
 
@@ -4652,7 +4652,7 @@ export interface NativeDocumentStateChecksum {
 export async function nativeCollabStateChecksum(
   docId?: string | null
 ): Promise<NativeDocumentStateChecksum | null> {
-  if (!isTauriDesktopRuntime()) return null;
+  if (!isTauriDesktopRuntime() && !isWebEngineMode()) return null;
   return invokeNative<NativeDocumentStateChecksum>('native_collab_state_checksum', {
     docId: docId ?? null,
   });

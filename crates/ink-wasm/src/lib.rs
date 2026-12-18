@@ -21,6 +21,10 @@ pub use inner::*;
 // serialize→open round-trip where the wasm engine cannot be constructed.
 pub mod storage;
 
+// TASK-208 web collab parity (NET-1): pure arg/body parsing helpers, kept out of
+// the wasm32-only bindings so their contracts are host-testable.
+pub mod collab_args;
+
 // Desktop test-only inclusion of the app slot module: `app.rs` itself is
 // wasm-agnostic (RefCell slot + re-entrancy guards), so its semantics are
 // unit-tested on the host target, where the wasm `EngineHandle` cannot be

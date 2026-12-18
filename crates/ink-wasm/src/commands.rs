@@ -7,7 +7,18 @@
 //! an unhandled rejection (full OPFS persistence lands in TASK-209).
 
 use super::app::WasmApp;
+use crate::collab_args::{
+    parse_dispose_strokes, parse_tile_delta_batch, percent_decode, remote_stroke_points,
+    remote_stroke_start_params,
+};
+use ink_engine::collab::{
+    apply_layer_mask_packet, apply_tile_delta_packet, compute_document_checksum,
+    compute_document_state_checksum, encode_captured_tile_packets, encode_layer_mask_packet,
+    encode_layer_tile_packets, set_tile_capture_enabled, take_captured_layer, RemoteStrokePoint,
+    RemoteStrokeStartParams,
+};
 use ink_engine::types::{CameraState, EngineCommand, NativeInputSample, ViewportRect};
+use ink_engine::TileCoord;
 use serde_json::{json, Value};
 
 // ---- arg helpers (camelCase, Tauri IPC style) ----
@@ -33,6 +44,43 @@ fn bool_arg(args: &Value, key: &str, default: bool) -> bool {
 
 fn doc_id_of(app: &WasmApp, args: &Value) -> String {
     str_arg(args, "docId").unwrap_or_else(|| app.doc_id.clone())
+}
+
+/// Active document id for a collab command: explicit `docId` arg, else the
+/// `x-doc-id` raw-body header, else the DocumentManager's active document.
+/// `WasmApp::doc_id` is only the initial wasm document and is never updated by
+/// create/switch, so it must not be the fallback for a synced collab document.
+fn collab_doc_id(
+    app: &WasmApp,
+    args: &Value,
+    headers: Option<&serde_json::Map<String, Value>>,
+) -> String {
+    if let Some(id) = str_arg(args, "docId").filter(|s| !s.is_empty()) {
+        return id;
+    }
+    if let Some(id) = headers.and_then(|h| h.get("x-doc-id")).and_then(Value::as_str) {
+        let id = percent_decode(id);
+        if !id.is_empty() {
+            return id;
+        }
+    }
+    app.handle
+        .documents()
+        .read()
+        .active_document_id()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| app.doc_id.clone())
+}
+
+fn collab_header<'a>(
+    headers: Option<&'a serde_json::Map<String, Value>>,
+    key: &str,
+) -> Option<&'a str> {
+    headers.and_then(|h| h.get(key)).and_then(Value::as_str)
+}
+
+fn raw_body(args: &Value) -> Result<Vec<u8>, String> {
+    typed_arg::<Vec<u8>>(args, "__rawBody")?.ok_or_else(|| "missing __rawBody".to_string())
 }
 
 /// Parse a required/optional typed arg out of the JSON args.
@@ -742,6 +790,260 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
             )
         }
 
+        // ================= collab web parity (NET-1) =================
+        // Mirrors src-tauri's native_collab_* commands (§9 native_tools.rs) on the
+        // shared engine: live remote drafts map to EngineCommand::RemoteStroke*,
+        // committed tile/mask packets go through the same ink_engine::collab core.
+
+        // ---- live remote stroke drafts ----
+        "native_collab_remote_stroke_start" => {
+            let params: RemoteStrokeStartParams = remote_stroke_start_params(&args)?;
+            app.handle.send_command(EngineCommand::RemoteStrokeStart(params));
+            Ok(json!(null))
+        }
+        "native_collab_remote_stroke_chunk" => {
+            let peer_id = str_arg(&args, "peerId").ok_or("peerId required")?;
+            let stroke_id = str_arg(&args, "strokeId").ok_or("strokeId required")?;
+            let points: Vec<RemoteStrokePoint> = remote_stroke_points(&args)?;
+            app.handle.send_command(EngineCommand::RemoteStrokeChunk {
+                peer_id,
+                stroke_id,
+                points,
+            });
+            Ok(json!(null))
+        }
+        "native_collab_remote_stroke_finish" => {
+            let peer_id = str_arg(&args, "peerId").ok_or("peerId required")?;
+            let stroke_id = str_arg(&args, "strokeId").ok_or("strokeId required")?;
+            app.handle
+                .send_command(EngineCommand::RemoteStrokeFinish { peer_id, stroke_id });
+            Ok(json!(null))
+        }
+        "native_collab_remote_stroke_dispose" => {
+            let peer_id = str_arg(&args, "peerId").ok_or("peerId required")?;
+            let stroke_id = str_arg(&args, "strokeId").ok_or("strokeId required")?;
+            app.handle
+                .send_command(EngineCommand::RemoteStrokeDispose { peer_id, stroke_id });
+            Ok(json!(null))
+        }
+        "native_collab_remote_peer_dispose" => {
+            let peer_id = str_arg(&args, "peerId").ok_or("peerId required")?;
+            app.handle
+                .send_command(EngineCommand::RemotePeerDispose { peer_id });
+            Ok(json!(null))
+        }
+        "native_collab_remote_layer_dispose" => {
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            app.handle
+                .send_command(EngineCommand::RemoteLayerDispose { layer_id });
+            Ok(json!(null))
+        }
+        "native_collab_remote_drafts_clear" => {
+            app.handle.send_command(EngineCommand::RemoteDraftsClear);
+            Ok(json!(null))
+        }
+
+        // ---- collab point/tile capture toggle (was a false stub) ----
+        "native_engine_set_collab_points_enabled" => {
+            let enabled = bool_arg(&args, "enabled", false);
+            // Same two effects as the native host: the engine flag (live point
+            // events) and the CoW tile-capture switch used by stroke commits.
+            set_tile_capture_enabled(enabled);
+            app.handle.send_command(EngineCommand::SetCollabPointsEnabled(enabled));
+            Ok(json!(null))
+        }
+
+        // ---- committed tile / mask encode + state checksums ----
+        "native_collab_encode_tiles" => {
+            let did = collab_doc_id(app, &args, None);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let coords: Option<Vec<TileCoord>> =
+                args.get("coords").and_then(Value::as_array).map(|arr| {
+                    arr.iter()
+                        .map(|c| {
+                            TileCoord::new(
+                                c.get("tx").and_then(Value::as_i64).unwrap_or(0) as i32,
+                                c.get("ty").and_then(Value::as_i64).unwrap_or(0) as i32,
+                            )
+                        })
+                        .collect()
+                });
+            let capture_id = u64_arg(&args, "captureId");
+            let captured = capture_id.and_then(|id| take_captured_layer(id, &layer_id));
+            let packets = if let Some(capture) = captured {
+                let scratch = {
+                    let docs = app.handle.documents();
+                    let mgr = docs.read();
+                    std::sync::Arc::clone(mgr.scratch_backend())
+                };
+                encode_captured_tile_packets(&capture, coords.as_deref(), Some(scratch.as_ref()))?
+            } else {
+                let (doc_snap, scratch) = {
+                    let docs = app.handle.documents();
+                    let mgr = docs.read();
+                    let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+                    let doc = mgr
+                        .get_document(&did)
+                        .ok_or_else(|| format!("Document not found: {did}"))?;
+                    (doc.clone_cow_snapshot(), scratch)
+                };
+                encode_layer_tile_packets(
+                    &doc_snap,
+                    &layer_id,
+                    coords.as_deref(),
+                    Some(scratch.as_ref()),
+                )?
+            };
+            let total: usize = 4 + packets.iter().map(|p| 4 + p.len()).sum::<usize>();
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(&(packets.len() as u32).to_le_bytes());
+            for pkt in packets {
+                out.extend_from_slice(&(pkt.len() as u32).to_le_bytes());
+                out.extend_from_slice(&pkt);
+            }
+            Ok(json!(out))
+        }
+        "native_collab_encode_mask" => {
+            let did = collab_doc_id(app, &args, None);
+            let layer_id = str_arg(&args, "layerId").ok_or("layerId required")?;
+            let (doc_snap, scratch) = {
+                let docs = app.handle.documents();
+                let mgr = docs.read();
+                let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+                let doc = mgr
+                    .get_document(&did)
+                    .ok_or_else(|| format!("Document not found: {did}"))?;
+                (doc.clone_cow_snapshot(), scratch)
+            };
+            let bytes = encode_layer_mask_packet(&doc_snap, &layer_id, Some(scratch.as_ref()))?;
+            Ok(json!(bytes))
+        }
+        "native_collab_checksum" => {
+            let did = collab_doc_id(app, &args, None);
+            let (doc_snap, scratch) = {
+                let docs = app.handle.documents();
+                let mgr = docs.read();
+                let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+                let doc = mgr
+                    .get_document(&did)
+                    .ok_or_else(|| format!("Document not found: {did}"))?;
+                (doc.clone_cow_snapshot(), scratch)
+            };
+            Ok(json!(compute_document_checksum(
+                &doc_snap,
+                Some(scratch.as_ref())
+            )))
+        }
+        "native_collab_state_checksum" => {
+            let did = collab_doc_id(app, &args, None);
+            let (doc_snap, scratch) = {
+                let docs = app.handle.documents();
+                let mgr = docs.read();
+                let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+                let doc = mgr
+                    .get_document(&did)
+                    .ok_or_else(|| format!("Document not found: {did}"))?;
+                (doc.clone_cow_snapshot(), scratch)
+            };
+            serde_json::to_value(compute_document_state_checksum(
+                &doc_snap,
+                Some(scratch.as_ref()),
+            ))
+            .map_err(|e| e.to_string())
+        }
+
+        // ---- committed tile/mask apply (raw body + IPC headers) ----
+        "native_collab_apply_tile_delta" => {
+            let headers = args.get("__headers").and_then(Value::as_object);
+            let did = collab_doc_id(app, &args, headers);
+            let layer_id = collab_header(headers, "x-layer-id")
+                .map(percent_decode)
+                .ok_or("Missing x-layer-id header")?;
+            let bump_epoch = collab_header(headers, "x-bump-epoch")
+                .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+                .unwrap_or(true);
+            let body = raw_body(&args)?;
+            let info = {
+                let docs = app.handle.documents();
+                let mut mgr = docs.write();
+                let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+                let doc = mgr
+                    .get_document_mut(&did)
+                    .ok_or_else(|| format!("Document not found: {did}"))?;
+                apply_tile_delta_packet(doc, &layer_id, &body, bump_epoch, Some(scratch.as_ref()))?
+            };
+            app.handle.send_command(EngineCommand::SyncActiveDocument);
+            serde_json::to_value(info).map_err(|e| e.to_string())
+        }
+        "native_collab_apply_tile_deltas" => {
+            let headers = args.get("__headers").and_then(Value::as_object);
+            let did = collab_doc_id(app, &args, headers);
+            let bump_epoch = collab_header(headers, "x-bump-epoch")
+                .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+                .unwrap_or(true);
+            let mut dispose_strokes =
+                parse_dispose_strokes(collab_header(headers, "x-dispose-strokes"));
+            let body = raw_body(&args)?;
+            let entries = parse_tile_delta_batch(&body)?;
+            if entries.is_empty() {
+                if !dispose_strokes.is_empty() {
+                    app.handle.send_command(EngineCommand::RemoteStrokesHandoff {
+                        strokes: std::mem::take(&mut dispose_strokes),
+                    });
+                }
+                return Ok(json!(0));
+            }
+            let mut applied: u32 = 0;
+            {
+                let docs = app.handle.documents();
+                let mut mgr = docs.write();
+                let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+                let doc = mgr
+                    .get_document_mut(&did)
+                    .ok_or_else(|| format!("Document not found: {did}"))?;
+                for (layer_id, pkt) in &entries {
+                    if apply_tile_delta_packet(
+                        doc,
+                        layer_id,
+                        pkt,
+                        bump_epoch,
+                        Some(scratch.as_ref()),
+                    )
+                    .is_ok()
+                    {
+                        applied += 1;
+                    }
+                }
+            }
+            if !dispose_strokes.is_empty() {
+                app.handle.send_command(EngineCommand::RemoteStrokesHandoff {
+                    strokes: std::mem::take(&mut dispose_strokes),
+                });
+            } else if applied > 0 {
+                app.handle.send_command(EngineCommand::SyncActiveDocument);
+            }
+            Ok(json!(applied))
+        }
+        "native_collab_apply_mask" => {
+            let headers = args.get("__headers").and_then(Value::as_object);
+            let did = collab_doc_id(app, &args, headers);
+            let layer_id = collab_header(headers, "x-layer-id")
+                .map(percent_decode)
+                .ok_or("Missing x-layer-id header")?;
+            let body = raw_body(&args)?;
+            {
+                let docs = app.handle.documents();
+                let mut mgr = docs.write();
+                let scratch = std::sync::Arc::clone(mgr.scratch_backend());
+                let doc = mgr
+                    .get_document_mut(&did)
+                    .ok_or_else(|| format!("Document not found: {did}"))?;
+                apply_layer_mask_packet(doc, &layer_id, &body, Some(scratch.as_ref()))?;
+            }
+            app.handle.send_command(EngineCommand::SyncActiveDocument);
+            Ok(json!(null))
+        }
+
         // ============ offscreen previews + Storage/IO + native-only =============
         // Safe no-op stubs (preview images have no Web delivery channel in TASK-208;
         // full OPFS persistence lands in TASK-209). Null mirrors native Ok(None).
@@ -773,8 +1075,7 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
         | "native_engine_reset_history"
         | "native_engine_push_history_meta"
         | "native_engine_selective_undo"
-        | "native_engine_selective_redo"
-        | "native_engine_set_collab_points_enabled" => Ok(stub_default(cmd)),
+        | "native_engine_selective_redo" => Ok(stub_default(cmd)),
 
         _ => Err(format!("ink-wasm: command '{cmd}' not wired (TASK-208 scope)")),
     }
@@ -785,7 +1086,6 @@ pub fn dispatch(app: &mut WasmApp, cmd: &str, args: Value) -> Result<Value, Stri
 fn stub_default(cmd: &str) -> Value {
     match cmd {
         "native_engine_has_tone_texture" => json!(false),
-        "native_engine_set_collab_points_enabled" => json!(false),
         _ => json!(null),
     }
 }
