@@ -1923,7 +1923,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="space-y-4">
                 <div className="p-4 rounded-ui-md bg-ui-header border border-ui-subtle flex items-center gap-3.5">
                   <img
-                    src="/app-icon.png"
+                    src={`${import.meta.env.BASE_URL}app-icon.png`}
                     alt="Ink Studio"
                     className="w-10 h-10 object-contain shrink-0"
                   />

@@ -148,7 +148,7 @@ export const AboutModal: React.FC<AboutModalProps> = ({
           <div className="flex items-center gap-3.5">
             <div className="w-12 h-12 rounded-ui-md bg-ui-header border border-ui-subtle flex items-center justify-center shrink-0">
               <img
-                src="/app-icon.png"
+                src={`${import.meta.env.BASE_URL}app-icon.png`}
                 alt="Ink Studio"
                 className="w-8 h-8 object-contain"
               />
