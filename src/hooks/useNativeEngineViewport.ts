@@ -1670,8 +1670,11 @@ export function useNativeEngineViewport({
           if (!useUiStore.getState().isDrawing) {
             uiStoreActions.setIsDrawing(true);
           }
+          // TASK-212 Part 2 (Step 1): fire stroke-start only on the up→down
+          // transition. Previously this ran on every pointer-stat tick (~30-60 Hz),
+          // churning recoveryService for the whole duration of a stroke.
+          recoveryService.notifyNativeStrokeStart();
         }
-        recoveryService.notifyNativeStrokeStart();
       } else if (wasPressureDown) {
         endNativeDrawingState();
       }
