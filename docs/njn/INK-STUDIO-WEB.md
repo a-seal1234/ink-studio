@@ -1,18 +1,18 @@
 # Ink Studio — web side (GitHub Pages build)
 
 A guide to the **web** build of Ink Studio that is published for testing and sharing.
-The work is tracked under TASK-208 (web canvas / WASM transport bridge) in
-[`TASKS.md`](../TASKS.md).
+The work is tracked in the hub board (`not-just-note-main/TASKS.md`) and the task
+records under `docs/njn/tasks/` in this repo.
 
 ## What and where
 
 | | |
 |---|---|
 | App | Ink Studio — a painting app, compiled to web/WASM |
-| Our repo | [`a-seal1234/ink-studio`](https://github.com/a-seal1234/ink-studio) — **public** |
+| Our repo | [`a-seal1234/not-just-note-ink`](https://github.com/a-seal1234/not-just-note-ink) — **public** |
 | Upstream | [`praisesora/inkstudio`](https://github.com/praisesora/inkstudio) — reference only; never push to it |
-| Checkout | `inkstudio-spike/` (nested in this repo), branch `wasm-spike` |
-| Live URL | <https://a-seal1234.github.io/ink-studio/> |
+| Checkout | this repo, branch `main` |
+| Live URL | <https://a-seal1234.github.io/not-just-note-ink/> |
 | Why it exists | shared with testers to validate the web canvas on real devices (Xiaomi Pad 8, desktop) |
 
 ## Requirement: WebGPU
@@ -24,39 +24,25 @@ occupied by another workload, the `~/.local/bin/brave-amd` / `chromium-amd` wrap
 
 ## Build
 
-Run from the `inkstudio-spike/` checkout:
+Run from this repo's checkout:
 
 ```bash
 npm run build:wasm:web        # wasm-pack builds crates/ink-wasm → src/wasm-pkg
-INK_WEB_TARGET=1 INK_WEB_BASE=/ink-studio/ npx vite build   # → dist/
+INK_WEB_TARGET=1 INK_WEB_BASE=/not-just-note-ink/ npx vite build   # → dist/
 ```
 
-`INK_WEB_BASE=/ink-studio/` is required because GitHub Pages serves this repo under the
-`/ink-studio/` sub-path. For root hosting use plain `npm run build:web` (no base).
+`INK_WEB_BASE=/not-just-note-ink/` is required because GitHub Pages serves this repo
+under the `/not-just-note-ink/` sub-path. For root hosting use plain `npm run build:web`
+(no base).
 
 ## Deploy to GitHub Pages
 
-The site is served from the repository's **`gh-pages`** branch. Publish the built `dist/`
-there:
-
-```bash
-cd inkstudio-spike
-npm run build:wasm:web
-INK_WEB_TARGET=1 INK_WEB_BASE=/ink-studio/ npx vite build
-
-D=/tmp/ink-studio-ghpages
-rm -rf "$D" && mkdir -p "$D"
-cp -r dist/. "$D"/
-touch "$D/.nojekyll"
-cd "$D"
-git init -b gh-pages
-git remote add origin https://github.com/a-seal1234/ink-studio.git
-git add -A
-git commit -m "deploy: web build — <what changed>"
-git push -f origin gh-pages
-```
-
-GitHub Pages picks it up at <https://a-seal1234.github.io/ink-studio/> within about a minute.
+Pushing to **`main`** runs `.github/workflows/deploy-gh-pages.yml`, which builds the WASM
+engine + web app with `INK_WEB_BASE=/not-just-note-ink/` and deploys `dist/` via the
+`github-pages` environment (deployment branch policy: `main`). The site is live at
+<https://a-seal1234.github.io/not-just-note-ink/> within a few minutes. The legacy
+`gh-pages`-branch deploy and the landing-page `pages.yml` workflow were removed in the
+2026-12-18 reorg.
 
 ## Alternative: Cloudflare Pages
 
@@ -66,6 +52,7 @@ itself because the Cloudflare build container ships neither. Expect a multi-minu
 
 ## Notes
 
-- `.github/workflows/pages.yml` in the repo deploys the **landing page** (`site/`), not the web
-  app — the two are separate.
-- Recent web-side work (canvas routing fix, WebGPU gate, deploy) is recorded in `TASKS.md`.
+- The landing-page workflow (`pages.yml`) was deleted in the 2026-12-18 reorg; `site/`
+  remains in the tree untouched. `deploy-gh-pages.yml` solely owns the Pages site.
+- Recent web-side work (canvas routing fix, WebGPU gate, deploy, bake IPC envelope) is
+  recorded in the hub board and `docs/njn/tasks/`.

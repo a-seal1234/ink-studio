@@ -1,3 +1,23 @@
+# Not Just Note — Ink
+
+Fork of [Ink Studio](https://github.com/praisesora/inkstudio) carrying the web/WASM +
+Android/Tauri work for the Not Just Note family (upstream product docs and attribution
+are kept below).
+
+- **Live WebGPU build:** <https://a-seal1234.github.io/not-just-note-ink/> — GitHub Pages,
+  branch `main`, sub-path `/not-just-note-ink/` (`.github/workflows/deploy-gh-pages.yml`)
+- **Sibling repos:** [not-just-note-main](https://github.com/a-seal1234/not-just-note-main)
+  (hub: roadmap, task board, Krita patch series) ·
+  [not-just-note-krita](https://github.com/a-seal1234/not-just-note-krita) (Krita fork, branch `pen-pdf`)
+- **Docs:** `docs/njn/` — web build guide `docs/njn/INK-STUDIO-WEB.md`, task records
+  `docs/njn/tasks/TASK-*`
+- **Status (2026-12-18):** web OPFS persistence + crash restore, canvas/paper texture
+  restore, collab web parity, and the Android 3D-bake raw-body IPC envelope + BG restore
+  are landed and device-verified on Pad 8.
+- **Caveats:** web PNG export still pending; the 2-peer GPU smoke test is pending; CI
+  "Build frontend" fails on runners for environment reasons (missing generated
+  `src/wasm-pkg` step — see board).
+
 # Ink Studio
 
 A free and open source painting app for Windows. Illustration, comics, a bit of animation, and drawing with friends on the same canvas.
