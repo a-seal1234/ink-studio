@@ -61,6 +61,19 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      # The frontend imports the generated WASM bindings (src/wasm-pkg, gitignored);
+      # generate them before tsc/vite so a clean checkout can resolve the module.
+      # Mirrors deploy-gh-pages.yml.
+      - name: Setup wasm-pack
+        uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: 'latest'
+
+      - name: Build WASM engine (web target)
+        env:
+          RUSTFLAGS: --cfg=web_sys_unstable_apis
+        run: npm run build:wasm:web
+
       # Before cargo: `tauri::generate_context!` embeds the built frontend (`dist`).
       - name: Build frontend
         id: build-frontend

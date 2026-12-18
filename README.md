@@ -14,9 +14,7 @@ are kept below).
 - **Status (2026-12-18):** web OPFS persistence + crash restore, canvas/paper texture
   restore, collab web parity, and the Android 3D-bake raw-body IPC envelope + BG restore
   are landed and device-verified on Pad 8.
-- **Caveats:** web PNG export still pending; the 2-peer GPU smoke test is pending; CI
-  "Build frontend" fails on runners for environment reasons (missing generated
-  `src/wasm-pkg` step — see board).
+- **Caveats:** web PNG export still pending; the 2-peer GPU smoke test is pending.
 
 # Ink Studio
 
