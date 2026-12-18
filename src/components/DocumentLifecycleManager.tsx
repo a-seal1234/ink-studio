@@ -3166,6 +3166,9 @@ export const DocumentLifecycleManager: React.FC<DocumentLifecycleManagerProps> =
             : doc?.perspectiveRuler ?? null,
           straightRuler: isStillActive ? storeState.straightRuler : doc?.straightRuler ?? null,
           animationTimeline: rawAnim ? { ...rawAnim, isPlaying: false } : null,
+          canvasTexture: isStillActive
+            ? storeState.canvasTexture ?? null
+            : doc?.canvasTexture ?? null,
         };
       });
     }, [activeDocumentId]);

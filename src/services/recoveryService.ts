@@ -10,6 +10,7 @@ import {
   VectorStroke,
   LayerItem,
   CanvasColorMode,
+  CanvasTextureSettings,
   InkTimelapseMetadata,
   AnimationTimeline,
 } from '../types/editor';
@@ -61,6 +62,7 @@ export interface DocumentManifest {
   perspectiveRuler?: PerspectiveRuler | null;
   straightRuler?: StraightRuler | null;
   animationTimeline?: AnimationTimeline | null;
+  canvasTexture?: CanvasTextureSettings | null;
 }
 
 export interface CrashedSessionInfo {
@@ -617,6 +619,15 @@ class RecoveryService {
         sessionId,
         manifestJson,
       });
+      // Best-effort initial raster snapshot: a fresh document has no strokes yet,
+      // so the stroke-threshold/idle checkpoint gates would never fire and the
+      // journal would stay manifest-only — restoring it would lose the
+      // Background fill (and any raster drawn before the first gated checkpoint).
+      try {
+        await nativeRecoveryCheckpoint(sessionId, sessionId, manifestJson);
+      } catch (err) {
+        console.warn('[RecoveryService] Initial checkpoint failed (non-blocking):', err);
+      }
       if (this.currentSessionId === sessionId) {
         this.sessionInitializedOnDisk = true;
       }
