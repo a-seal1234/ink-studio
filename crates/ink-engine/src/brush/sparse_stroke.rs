@@ -202,10 +202,18 @@ struct SparseStrokePool {
 
 impl SparseStrokePool {
     fn new(device: &wgpu::Device, label: &'static str) -> Self {
+        let max_layers = device.limits().max_texture_array_layers.max(1);
+        // TASK-212 Part 2 (Step 3): pre-allocate the initial working set (page 0: 32 slots /
+        // 16 MiB) at engine init so a small stroke does not trigger a mid-stroke `alloc_page`
+        // spike (bulk `create_texture` + per-layer `create_view`). Bigger strokes still grow
+        // incrementally via `grow_if_needed` — existing slots never move, so there is no copy
+        // or wait; only the next page is allocated.
+        let mut pages = Vec::with_capacity(stroke_pages::STROKE_POOL_PAGES);
+        pages.push(Self::alloc_page(device, label, stroke_pages::page_capacity(0, max_layers)));
         Self {
             label,
-            pages: Vec::new(),
-            max_layers: device.limits().max_texture_array_layers.max(1),
+            pages,
+            max_layers,
             gen: 1,
             coord_to_slot: HashMap::new(),
             next_slot: 0,
