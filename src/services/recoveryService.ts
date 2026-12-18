@@ -995,11 +995,17 @@ class RecoveryService {
           try {
             const { validFrames } = await webDocumentStorage.readWalFrames(entry.docId);
             if (validFrames.length === 0) continue;
+            // The reused native restore modal reads the document name/dims from
+            // `manifest_json`. The catalog title is the only cheap metadata
+            // available at scan time — feed it in so the prompt shows the real
+            // document name instead of the "Untitled Document" fallback.
             crashed.push({
               session_id: entry.docId,
               timestamp: entry.updatedAt,
               pid: 0,
-              manifest_json: null,
+              manifest_json: entry.title
+                ? JSON.stringify({ documentName: entry.title })
+                : null,
               has_thumbnail: Boolean(entry.thumbnail && entry.thumbnail.byteLength > 0),
               thumbnail_data_url: null,
             });

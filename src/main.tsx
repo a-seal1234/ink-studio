@@ -12,6 +12,12 @@ import "./index.css";
 // storage stack (and its worker) out of the startup critical path; Tauri
 // desktop/Android runtime is excluded (native std::fs paths stay intact) and
 // any failure here must never block app startup.
+//
+// Web startup also eagerly preloads the `ink-wasm` pkg (module download +
+// instantiation, no canvas binding): the WebGPU surface is bound when the
+// canvas mounts, but the multi-MB module fetch happens in parallel with React
+// boot so the startup session-restore prompt can hydrate an OPFS document the
+// moment the user clicks Restore — without an uninitialized-engine failure.
 if (
   typeof window !== "undefined" &&
   !(window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__
@@ -20,6 +26,11 @@ if (
     .then((m) => m.webDocumentStorage.init())
     .catch(() => {
       // Storage init is best-effort — the app must boot regardless.
+    });
+  void import("./utils/wasmEngineClient")
+    .then((m) => m.preloadInkWasm())
+    .catch(() => {
+      // Preload is best-effort — the canvas mount retries via initWasmEngine.
     });
 }
 

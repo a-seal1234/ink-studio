@@ -61,11 +61,36 @@ export async function loadInkWasm(): Promise<InkWasmModule> {
   if (mod) return mod;
   // @ts-ignore — generated wasm-bindgen glue (copied to src/wasm-pkg by build:wasm:web).
   const m = (await import('../wasm-pkg/ink_wasm.js')) as InkWasmModule;
-  mod = m;
   if (typeof m.default === 'function') {
-    await m.default();
+    try {
+      await m.default();
+    } catch (err) {
+      // Instantiation failed — do NOT cache a half-initialized module; the
+      // next caller (canvas mount / preload retry) starts from scratch.
+      throw err;
+    }
   }
+  mod = m;
   return m;
+}
+
+/**
+ * Eagerly download + instantiate the wasm pkg at startup — WITHOUT binding a
+ * canvas. The WebGPU surface is bound later by `init_app` when the canvas
+ * mounts; preloading moves the multi-MB module fetch off the first-canvas
+ * critical path so startup actions that need the engine (the session-restore
+ * prompt hydrating an OPFS document, cold-save serialization) never stall on
+ * a cold module fetch or hit an uninitialized engine.
+ *
+ * Best-effort: failures are logged and swallowed — the canvas mount retries
+ * through `initWasmEngine`, which shares this loader.
+ */
+export async function preloadInkWasm(): Promise<void> {
+  try {
+    await loadInkWasm();
+  } catch (err) {
+    console.warn('[ink-wasm] eager preload failed (canvas mount will retry):', err);
+  }
 }
 
 /**

@@ -49,7 +49,7 @@ import { recoveryService, CrashedSessionInfo } from '../services/recoveryService
 import { webDocumentStorage, WebStorageLockConflictError } from '../utils/webStorage/webDocumentStorage';
 import { WAL_ENTRY_LAYER_MUTATION, WAL_ENTRY_VECTOR_STROKE } from '../utils/webStorage/walFormat';
 import { webSerializeInk } from '../utils/wasmEngineClient';
-import { isWebEngineMode } from '../utils/engineTransport';
+import { isEngineBackendActive, isWebEngineMode, waitForWebEngineReady } from '../utils/engineTransport';
 import { multiplayerService } from '../services/multiplayerService';
 import {
   colorSetsStoreActions,
@@ -1530,15 +1530,10 @@ export function useDocumentLifecycle({
           const restoredColorMode: any =
             typeof manifest.colorMode === 'string' ? manifest.colorMode : 'rgb';
           // Engine hydration: full raster fidelity from the `.ink` snapshot when
-          // present; otherwise the React-side (replayed) layers seed the engine.
+          // present; otherwise the React-side (replayed) layers seed the canvas.
           const stored = await webDocumentStorage.loadDocument(session.session_id);
-          if (stored?.inkBytes) {
-            await openNativeDocumentBytes(
-              session.session_id,
-              `${session.session_id}.ink`,
-              stored.inkBytes
-            );
-          } else {
+          const inkBytes = stored?.inkBytes ?? null;
+          if (!inkBytes) {
             loadDocument(
               {
                 name: restoredName,
@@ -1548,6 +1543,13 @@ export function useDocumentLifecycle({
               },
               session.session_id,
               true
+            );
+          } else if (isEngineBackendActive()) {
+            // Engine already up: hydrate directly (unchanged behavior).
+            await openNativeDocumentBytes(
+              session.session_id,
+              `${session.session_id}.ink`,
+              inkBytes
             );
           }
           const resolvedActiveLayerId =
@@ -1586,6 +1588,29 @@ export function useDocumentLifecycle({
             straightRuler: (manifest.straightRuler as any) ?? null,
             animationTimeline: (manifest.animationTimeline as any) ?? null,
           });
+          if (inkBytes && !isEngineBackendActive()) {
+            // Engine not up yet — the restore prompt can be clicked on the
+            // welcome screen before any canvas mounts. Enter the workspace
+            // first (the canvas mount starts the engine and binds the WebGPU
+            // surface; the module itself is eagerly preloaded at startup), and
+            // hold the loading guard so the engine-ready auto-hydration cannot
+            // clobber the restored layers before the snapshot lands.
+            uiStoreActions.setLoading(true, t('Restoring Canvas...'));
+            try {
+              uiStoreActions.setAppView('workspace');
+              const ready = await waitForWebEngineReady(20_000);
+              if (!ready) {
+                throw new Error('Web engine did not become ready in time');
+              }
+              await openNativeDocumentBytes(
+                session.session_id,
+                `${session.session_id}.ink`,
+                inkBytes
+              );
+            } finally {
+              uiStoreActions.setLoading(false, '');
+            }
+          }
           uiStoreActions.setAppView('workspace');
           needsAdaptiveFitRef.current = true;
           pendingFitDimsRef.current = restoredDims;
