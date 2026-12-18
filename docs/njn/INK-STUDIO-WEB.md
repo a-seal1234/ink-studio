@@ -37,9 +37,10 @@ under the `/not-just-note-ink/` sub-path. For root hosting use plain `npm run bu
 
 ## Deploy to GitHub Pages
 
-Pushing to **`main`** runs `.github/workflows/deploy-gh-pages.yml`, which builds the WASM
-engine + web app with `INK_WEB_BASE=/not-just-note-ink/` and deploys `dist/` via the
-`github-pages` environment (deployment branch policy: `main`). The site is live at
+The deploy is a manual publish action: run `.github/workflows/deploy-gh-pages.yml` via
+**workflow_dispatch** on `main`. It builds the WASM engine + web app with
+`INK_WEB_BASE=/not-just-note-ink/` and deploys `dist/` via the `github-pages`
+environment (deployment branch policy: `main`). The site is live at
 <https://a-seal1234.github.io/not-just-note-ink/> within a few minutes. The legacy
 `gh-pages`-branch deploy and the landing-page `pages.yml` workflow were removed in the
 2026-12-18 reorg.

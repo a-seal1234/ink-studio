@@ -18,12 +18,10 @@ name: Deploy Web App to GitHub Pages
 #
 # NOTE: the legacy landing-page workflow (.github/workflows/pages.yml, ./site)
 # was deleted in the 2026-12-18 repo reorg so this workflow solely owns the
-# Pages site; it fires on main pushes (the default branch).
+# Pages site. It is a manual publish action: run it via workflow_dispatch on
+# main when a build should go live (pushes no longer deploy automatically).
 
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
 
 permissions:
