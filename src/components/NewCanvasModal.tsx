@@ -9,13 +9,19 @@ import {
   Smartphone,
   Check,
   AlertTriangle,
+  NotebookPen,
+  FileText,
+  Trash2,
 } from 'lucide-react';
 import {
   CanvasColorMode,
   CanvasTextureSettings,
   NewCanvasOptions,
+  NewCanvasPdfSourceSelection,
+  NoteinkPageTemplate,
   sanitizeCanvasTextureSettings,
 } from '../types/editor';
+import { NOTEBOOK_PAGE_TEMPLATES, sanitizeNoteinkPageTemplate } from '../utils/notebookModel';
 import {
   CanvasTexturePicker,
   getCachedCanvasTextureSwatchUrl,
@@ -421,6 +427,29 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
     sanitizeCanvasTextureSettings(initialCanvasTexture)
   );
 
+  // TASK-214 Slice 3 — document mode switcher (Canvas vs Notebook).
+  // Default stays 'canvas' so the legacy 1-click path is untouched
+  // (Invariant 1: New Blank Note remains primary, zero added steps).
+  const [docMode, setDocMode] = useState<'canvas' | 'notebook'>('canvas');
+  const [pageTemplate, setPageTemplate] = useState<NoteinkPageTemplate>('blank');
+  const [pdfSource, setPdfSource] = useState<NewCanvasPdfSourceSelection | null>(null);
+  const [pdfSourceError, setPdfSourceError] = useState<string | null>(null);
+  const pdfFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handlePdfFileChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = ''; // allow re-picking the same file
+    if (!file) return;
+    const isPdf =
+      file.type === 'application/pdf' || /\.pdf$/i.test(file.name || '');
+    if (!isPdf) {
+      setPdfSourceError(t('Please choose a PDF file (.pdf)'));
+      return;
+    }
+    setPdfSourceError(null);
+    setPdfSource({ name: file.name, sizeBytes: file.size, file });
+  }, [t]);
+
   const wasOpenRef = useRef(false);
 
   // Sync state strictly on open transition
@@ -447,6 +476,11 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
       if (matched && matched.category !== 'custom') {
         setActiveTab(matched.category);
       }
+      // TASK-214 — reset notebook-mode state on every open transition.
+      setDocMode('canvas');
+      setPageTemplate('blank');
+      setPdfSource(null);
+      setPdfSourceError(null);
     }
     wasOpenRef.current = isOpen;
   }, [
@@ -647,6 +681,15 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
       colorMode,
       defaultFrequency: safeFreq,
       canvasTexture: sanitizeCanvasTextureSettings(canvasTexture),
+      // TASK-214 Slice 3 — notebook mode fields. Canvas mode omits them so
+      // the legacy payload is byte-identical (Invariant 1).
+      ...(docMode === 'notebook'
+        ? {
+            mode: 'notebook' as const,
+            pageTemplate: sanitizeNoteinkPageTemplate(pageTemplate),
+            pdfSource: pdfSource ?? null,
+          }
+        : {}),
     });
     onClose();
   }, [
@@ -654,12 +697,15 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
     canvasTexture,
     colorMode,
     defaultFrequency,
+    docMode,
     documentName,
     dpi,
     height,
     lockRatio,
     onClose,
     onCreate,
+    pageTemplate,
+    pdfSource,
     ratioX,
     ratioY,
     selectedPresetId,
@@ -719,7 +765,7 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
           <div className="flex items-center gap-2">
             <FilePlus className="w-3.5 h-3.5 text-ui-accent" />
             <h2 id={titleId} className="text-xs font-medium text-ui-primary">
-              {t('New Canvas')}
+              {docMode === 'notebook' ? t('New Notebook') : t('New Canvas')}
             </h2>
           </div>
           <button
@@ -731,6 +777,48 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
           >
             <X className="w-3.5 h-3.5" />
           </button>
+        </div>
+
+        {/* TASK-214 Slice 3 — mode switcher: Canvas vs Notebook.
+            Canvas stays the default so the 1-click blank-note path is
+            unchanged (Invariant 1). */}
+        <div className="px-4 pt-2.5 shrink-0" data-testid="new-canvas-mode-switcher">
+          <div
+            className="grid grid-cols-2 gap-0.5 bg-ui-input p-0.5 rounded-ui-sm border border-ui-subtle"
+            role="tablist"
+            aria-label={t('Document mode')}
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={docMode === 'canvas'}
+              data-testid="mode-canvas"
+              onClick={() => setDocMode('canvas')}
+              className={`flex items-center justify-center gap-1.5 py-1.5 rounded-ui-xs text-[11px] transition-colors cursor-pointer ${
+                docMode === 'canvas'
+                  ? 'bg-ui-control-active text-ui-primary font-medium'
+                  : 'text-ui-muted hover:text-ui-primary'
+              }`}
+            >
+              <Paintbrush className="w-3 h-3" />
+              <span>{t('Canvas')}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={docMode === 'notebook'}
+              data-testid="mode-notebook"
+              onClick={() => setDocMode('notebook')}
+              className={`flex items-center justify-center gap-1.5 py-1.5 rounded-ui-xs text-[11px] transition-colors cursor-pointer ${
+                docMode === 'notebook'
+                  ? 'bg-ui-control-active text-ui-primary font-medium'
+                  : 'text-ui-muted hover:text-ui-primary'
+              }`}
+            >
+              <NotebookPen className="w-3 h-3" />
+              <span>{t('Notebook')}</span>
+            </button>
+          </div>
         </div>
 
         {/* Body: 2-Pane Split */}
@@ -873,6 +961,110 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
                 className="w-full px-2.5 py-1.5 text-xs bg-ui-input border border-ui-default rounded-ui-sm text-ui-primary placeholder:text-ui-muted/60"
               />
             </section>
+
+            {/* TASK-214 Slice 3 — notebook-only: page template + Start from PDF */}
+            {docMode === 'notebook' && (
+              <section className="space-y-2" data-testid="notebook-options">
+                <span className="text-[11px] font-medium text-ui-muted block">
+                  {t('Page Template')}
+                </span>
+                <div
+                  className="grid grid-cols-4 gap-1"
+                  role="radiogroup"
+                  aria-label={t('Page Template')}
+                  data-testid="notebook-page-templates"
+                >
+                  {NOTEBOOK_PAGE_TEMPLATES.map((tpl) => {
+                    const active = pageTemplate === tpl.id;
+                    return (
+                      <button
+                        key={tpl.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        data-testid={`page-template-${tpl.id}`}
+                        onClick={() => setPageTemplate(tpl.id)}
+                        className={`px-2 py-1.5 rounded-ui-sm border text-[11px] transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-ui-control-active text-ui-primary border-ui-accent-border font-medium'
+                            : 'bg-ui-panel/70 text-ui-secondary border-transparent hover:bg-ui-control-hover hover:text-ui-primary'
+                        }`}
+                      >
+                        {td(tpl.label)}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="space-y-1.5 pt-1">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-medium text-ui-muted">
+                      {t('Start from PDF')}
+                    </span>
+                    <span className="text-[10px] text-ui-muted">
+                      {t('Optional')}
+                    </span>
+                  </div>
+                  {pdfSource ? (
+                    <div
+                      className="flex items-center gap-2 px-2.5 py-1.5 rounded-ui-sm bg-ui-input border border-ui-subtle"
+                      data-testid="pdf-source-selected"
+                    >
+                      <FileText className="w-3.5 h-3.5 text-ui-accent shrink-0" />
+                      <span className="text-[11px] text-ui-primary truncate flex-1">
+                        {pdfSource.name}
+                      </span>
+                      <span className="text-[10px] font-ui-mono text-ui-muted shrink-0">
+                        {(pdfSource.sizeBytes / 1024 / 1024).toFixed(1)} MB
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPdfSource(null);
+                          setPdfSourceError(null);
+                        }}
+                        className="w-5 h-5 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer shrink-0"
+                        title={t('Remove PDF')}
+                        aria-label={t('Remove PDF')}
+                        data-testid="pdf-source-remove"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => pdfFileInputRef.current?.click()}
+                      className="w-full px-2.5 py-2 rounded-ui-sm border border-dashed border-ui-default text-[11px] text-ui-secondary hover:text-ui-primary hover:border-ui-accent-border transition-colors cursor-pointer flex items-center justify-center gap-1.5"
+                      data-testid="pdf-source-pick"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      {t('Choose a PDF to link pages from')}
+                    </button>
+                  )}
+                  <input
+                    ref={pdfFileInputRef}
+                    type="file"
+                    accept="application/pdf,.pdf"
+                    className="hidden"
+                    data-testid="pdf-source-input"
+                    onChange={handlePdfFileChange}
+                    aria-label={t('Choose a PDF to link pages from')}
+                  />
+                  {pdfSourceError && (
+                    <div className="flex items-center gap-1.5 text-[10px] text-red-400">
+                      <AlertTriangle className="w-3 h-3 shrink-0" />
+                      <span>{pdfSourceError}</span>
+                    </div>
+                  )}
+                  <p className="text-[10px] text-ui-muted leading-snug">
+                    {t(
+                      'PDF pages are linked (not copied) into the notebook and stay editable as vector layers.'
+                    )}
+                  </p>
+                </div>
+              </section>
+            )}
 
             {/* Dimensions + Unit + Orientation */}
             <section className="space-y-2">
@@ -1281,8 +1473,9 @@ export const NewCanvasModal: React.FC<NewCanvasModalProps> = ({
               type="button"
               onClick={handleCreate}
               className="px-4 py-1.5 rounded-ui-sm bg-ui-accent text-ui-accent-contrast text-xs font-medium transition-opacity hover:opacity-90 cursor-pointer flex items-center gap-1.5"
+              data-testid="create-button"
             >
-              <span>{t('Create Canvas')}</span>
+              <span>{docMode === 'notebook' ? t('Create Notebook') : t('Create Canvas')}</span>
             </button>
           </div>
         </div>

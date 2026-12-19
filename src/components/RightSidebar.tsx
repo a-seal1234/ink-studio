@@ -25,6 +25,7 @@ import {
   Copy,
   Box,
   Compass,
+  FileText,
   Link2,
   SlidersHorizontal,
   Frame,
@@ -63,6 +64,7 @@ import {
   getLayerColorLabelPreset,
 } from '../utils/layerOrganization';
 import { ColorPanel } from './ColorPanel';
+import { PdfLinkedLayerControls } from './PdfLinkedLayerControls';
 import { notifyOccludersDirty } from './focus/focusHudUtils';
 import { acquireWorkspaceInteractionLock } from '../utils/workspacePointerGuard';
 import { positionContextMenu } from '../utils/contextMenuPosition';
@@ -226,6 +228,15 @@ export interface RightSidebarProps {
   onSetLayerMonoExpressMode?: (id: string, expressBlack: boolean, expressWhite: boolean) => void;
   onApplyExpressionColor?: (id: string) => void;
   onApplyLayerColor?: (id: string) => void;
+  /** TASK-214 — patches a `pdf-linked` layer's PdfLinkedMeta (crop/page/renderBg). */
+  onUpdatePdfLinkedLayer?: (
+    layerId: string,
+    patch: Partial<import('../types/editor').PdfLinkedMeta>
+  ) => void;
+  /** TASK-214 — creates a new `pdf-linked` layer from the notebook's PDF source. */
+  onAddPdfLinkedLayer?: () => void;
+  /** TASK-214 — page count of the referenced PDF source (clamps pageIndex). */
+  pdfSourcePageCount?: number;
   width?: number;
   onWidthChange?: (newWidth: number) => void;
   colorMode?: CanvasColorMode;
@@ -371,6 +382,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
   onToggleClipping,
   onToggleCollapse,
   onRenameLayer,
+  onMoveLayer,
   onReorderLayers,
   activeEditTarget = 'layer',
   onSelectEditTarget,
@@ -402,6 +414,9 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
   onSetLayerMonoExpressMode,
   onApplyExpressionColor,
   onApplyLayerColor,
+  onUpdatePdfLinkedLayer,
+  onAddPdfLinkedLayer,
+  pdfSourcePageCount,
   width = 176,
   onWidthChange,
   hasOpenDocument = true,
@@ -1687,6 +1702,20 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                   </div>
                 )}
 
+                {/* TASK-214 — PdfLinked layer controls (page/crop/renderBg/stacking) */}
+                {activeLayer && activeLayer.type === 'pdf-linked' && (
+                  <PdfLinkedLayerControls
+                    layer={activeLayer}
+                    sourcePageCount={pdfSourcePageCount}
+                    onUpdate={onUpdatePdfLinkedLayer}
+                    onMoveLayer={onMoveLayer}
+                    canMoveUp={layers.findIndex((l) => l.id === activeLayer.id) > 0}
+                    canMoveDown={
+                      layers.findIndex((l) => l.id === activeLayer.id) < layers.length - 1
+                    }
+                  />
+                )}
+
                 {/* Layer Search & Filter Organization Bar */}
                 <div
                   data-testid="layers-search-bar"
@@ -1969,6 +1998,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                       <div
                         key={layer.id}
                         data-layer-id={layer.id}
+                        data-layer-type={layer.type}
                         data-layer-folder={isFolder ? 'true' : 'false'}
                         data-layer-depth={depth}
                         data-layer-active={isActive ? 'true' : 'false'}
@@ -2748,6 +2778,15 @@ export const RightSidebar: React.FC<RightSidebarProps> = React.memo(({
                       title={t('New Folder / Group (Ctrl+G)')}
                       icon={<FolderPlus className="w-3 h-3" />}
                     />
+                    {onAddPdfLinkedLayer && (
+                      <IconButton
+                        size="xs"
+                        data-testid="add-pdf-linked-layer"
+                        onClick={() => onAddPdfLinkedLayer()}
+                        title={t('Link PDF Page as Layer')}
+                        icon={<FileText className="w-3 h-3" />}
+                      />
+                    )}
                     {(onAddLayerMask || onToggleLayerMask) && (
                       <IconButton
                         size="xs"

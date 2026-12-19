@@ -772,6 +772,11 @@ export interface DocumentTab {
   canvasTexture?: CanvasTextureSettings | null;
   /** Total active time spent working on this artwork, in milliseconds. */
   workTimeMs?: number;
+  /**
+   * TASK-214 — frontend notebook model (multi-page `.noteink` documents).
+   * Absent/null for single-canvas `.ink` (ink-v2) documents.
+   */
+  notebook?: NotebookDocumentMeta | null;
 }
 
 export type HistoryActionType =
@@ -1388,7 +1393,108 @@ export type LayerType =
   | 'vector'
   | 'frame'
   | 'adjustment'
-  | 'text';
+  | 'text'
+  /**
+   * TASK-214 — metadata-only layer referencing a page of an ingested PDF
+   * (`manifest.sources[]`). Mirrors the engine's `LayerType::PdfLinked`
+   * (kebab-case wire form). Has no tiles of its own (`has_tiles() == false`)
+   * and is NOT directly drawable — the LayerCapability mismatch guard on the
+   * engine side and `isDirectlyDrawableLayer()` on this side agree.
+   */
+  | 'pdf-linked';
+
+// ---- TASK-214 Slice 3: `.noteink` (noteink-v1) shared contract mirror ----
+//
+// These frontend types mirror the shared contract from
+// docs/njn/tasks/TASK-214/DESIGN.md (Rev. 2) §2.2 / §3.1 as implemented by
+// the ink-engine slices: `LayerNodeMeta` / `PdfLinkedMeta` / `NoteinkManifest`
+// serialize with `rename_all = "camelCase"`, so the wire keys are camelCase
+// (`pdfLinked`, `sourceId`, `pageIndex`, `cropRect`, `blendMode`, `renderBg`,
+// `pageCount`) except the fields the engine pins to snake_case explicitly
+// (`schema_version`, `embed_mode`). `LayerType` uses the kebab-case wire form
+// (`'pdf-linked'`). Once Slice 1 lands, serialization wiring is a straight
+// pass-through.
+
+/** Page template for non-PDF notebook pages (`manifest.pages[].template`). */
+export type NoteinkPageTemplate = 'blank' | 'grid' | 'ruled' | 'dot';
+
+/** `renderBg` semantics of a `PdfLinked` layer. */
+export type PdfLinkedRenderBg = 'transparent' | 'opaque';
+
+/**
+ * Metadata of a `pdf-linked` layer — mirrors the engine's nested
+ * `PdfLinkedMeta` (DESIGN.md §2.2). Stored on `LayerItem.pdfLinked`.
+ */
+export interface PdfLinkedMeta {
+  /** References `NoteinkSourceMeta.id` in `manifest.sources[]`. */
+  sourceId: string;
+  /** Which PDF page this layer shows (0-based). */
+  pageIndex: number;
+  /** `null`/absent = full page; otherwise `[x, y, w, h]` in PDF points. */
+  cropRect?: [number, number, number, number] | null;
+  /** `[a, b, c, d, e, f]` affine matrix (scale/rotate/translate). */
+  transform?: [number, number, number, number, number, number] | null;
+  /** Layer opacity 0.0–1.0 (defaults to the layer opacity when absent). */
+  opacity?: number;
+  /** Reuses the existing `BlendMode` enum; defaults to 'normal'. */
+  blendMode?: BlendMode;
+  /** `'transparent'` = overlay only; `null`/`'opaque'` = render the PDF page as background. */
+  renderBg?: PdfLinkedRenderBg | null;
+}
+
+/** One `manifest.pages[]` entry of a `.noteink` document (DESIGN.md §3.1). */
+export interface NoteinkPageMeta {
+  id: string;
+  dimensions: { width: number; height: number; dpi?: number };
+  /** Relative path of the per-page vector strokes JSON, e.g. `layers/p1.json`. */
+  ink: string;
+  /** Optional page template for non-PDF pages: blank | grid | ruled | dot. */
+  template?: NoteinkPageTemplate;
+}
+
+/** One `manifest.sources[]` entry — an ingested external file (DESIGN.md §3.1). */
+export interface NoteinkSourceMeta {
+  id: string;
+  kind: 'pdf';
+  /** Relative ZIP path, e.g. `sources/pdf/src-abc.pdf` (stored with STORE). */
+  path: string;
+  /** Hex sha256 of the ingested bytes (recorded at ingest time). */
+  sha256?: string;
+  pageCount?: number;
+  title?: string;
+  /** Default 'full'; future: 'subset' | 'external'. */
+  embed_mode?: 'full' | 'subset' | 'external';
+}
+
+/** Container format of the document being saved (DESIGN.md §1.2). */
+export type DocumentContainerFormat = 'ink-v2' | 'noteink-v1';
+
+/**
+ * Frontend notebook model for a multi-page document. Multi-page is a
+ * frontend/storage concern — the engine always operates on one page at a
+ * time (DESIGN.md §1.1), so this meta travels with the document tab and the
+ * active page index selects which page the engine currently shows.
+ */
+export interface NotebookDocumentMeta {
+  format: 'noteink-v1';
+  schema_version: 1;
+  name: string;
+  pages: NoteinkPageMeta[];
+  sources: NoteinkSourceMeta[];
+  /** Index into `pages` the engine currently operates on. */
+  activePageIndex: number;
+  /** True when this notebook started as a `.ink` (ink-v2) document and the
+   *  user explicitly accepted the one-way upgrade (DESIGN.md §1.2). */
+  upgradedFromInk?: boolean;
+}
+
+/** Selection made by the optional "Start from PDF" picker in the New Canvas dialog. */
+export interface NewCanvasPdfSourceSelection {
+  name: string;
+  sizeBytes: number;
+  /** Held for the chunked `File.slice` ingest (TASK-214 Slice 2 / Agent 2 wiring). */
+  file?: File;
+}
 
 export interface LayerItem {
   id: string;
@@ -1457,6 +1563,11 @@ export interface LayerItem {
   styles?: LayerStyles;
   // Vector Layer Data
   vectorStrokes?: VectorStroke[];
+  /**
+   * TASK-214 — `PdfLinked` metadata; present (and required) when
+   * `type === 'pdf-linked'`. Mirrors the engine's nested `PdfLinkedMeta`.
+   */
+  pdfLinked?: PdfLinkedMeta | null;
   // Comic Frame Data (for 'frame-folder' and legacy 'frame')
   comicFrames?: ComicFrame[];
   // Non-destructive Text Layer Data
@@ -1504,6 +1615,36 @@ export function hasTileBackedLayer(layer: Pick<LayerItem, 'type'> | null | undef
     layer?.type === 'frame' ||
     layer?.type === 'text'
   );
+}
+
+/** TASK-214 — true when the layer is a `pdf-linked` (PdfLinked) layer. */
+export function isPdfLinkedLayer(
+  layer: Pick<LayerItem, 'type'> | null | undefined
+): boolean {
+  return layer?.type === 'pdf-linked';
+}
+
+/**
+ * TASK-214 — frontend mirror of the engine's LayerCapability mismatch guard:
+ * only raster layers accept direct paint input. `pdf-linked` layers are
+ * metadata-only (no tiles, `has_tiles() == false`) and must never receive
+ * strokes directly — ink goes on a raster layer above/below them instead.
+ */
+export function isDirectlyDrawableLayer(
+  layer: Pick<LayerItem, 'type' | 'locked'> | null | undefined
+): boolean {
+  return layer?.type === 'raster' && layer.locked !== true;
+}
+
+/** TASK-214 — true when any layer in the list references a PDF source. */
+export function hasPdfLinkedLayers(layers: ReadonlyArray<Pick<LayerItem, 'type'>> | null | undefined): boolean {
+  return Array.isArray(layers) && layers.some((l) => l?.type === 'pdf-linked');
+}
+
+/** TASK-214 — resolves a layer's PdfLinked meta (null for non-pdf-linked layers). */
+export function getPdfLinkedMeta(layer: Pick<LayerItem, 'type' | 'pdfLinked'> | null | undefined): PdfLinkedMeta | null {
+  if (!layer || layer.type !== 'pdf-linked' || !layer.pdfLinked) return null;
+  return layer.pdfLinked;
 }
 
 export type Layer = LayerItem;
@@ -1560,6 +1701,16 @@ export interface NewCanvasOptions {
   colorMode: CanvasColorMode;
   defaultFrequency?: number;
   canvasTexture?: CanvasTextureSettings | null;
+  /**
+   * TASK-214 — document mode. Absent/'canvas' keeps the legacy single-canvas
+   * path byte-identical (Invariant 1: 1-click New Blank Note stays primary);
+   * 'notebook' creates a multi-page `.noteink` notebook instead.
+   */
+  mode?: 'canvas' | 'notebook';
+  /** Notebook page template for non-PDF pages (Blank / Grid / Ruled / Dot). */
+  pageTemplate?: NoteinkPageTemplate;
+  /** Optional "Start from PDF" selection from the New Canvas dialog. */
+  pdfSource?: NewCanvasPdfSourceSelection | null;
 }
 
 export type TimelapseCaptureArea = 'artwork' | 'canvas-view' | 'app-window';
@@ -1621,6 +1772,8 @@ export interface LoadedDocument {
   previewDataUrl?: string;
   /** Persisted active work time in milliseconds (restored from .ink, .sora, .psd/.psb). */
   workTimeMs?: number;
+  /** TASK-214 — notebook model restored from a `.noteink` (noteink-v1) document. */
+  notebook?: NotebookDocumentMeta | null;
 }
 
 export type CmykStandard = 'japan-color-2001' | 'us-web-coated-swop' | 'iso-coated-v2';

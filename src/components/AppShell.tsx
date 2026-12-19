@@ -1,4 +1,4 @@
-import React, { useMemo, useCallback, useEffect } from 'react';
+import React, { useMemo, useCallback, useEffect, useState, useRef } from 'react';
 import {
   AnimationTimeline,
   BlendMode,
@@ -9,6 +9,8 @@ import {
   LayerItem,
   MenuSection,
   NewCanvasOptions,
+  NotebookDocumentMeta,
+  PdfLinkedMeta,
   TransformSession,
   ShapeDragPreview,
   GradientDragPreview,
@@ -16,6 +18,13 @@ import {
   PenPathSession,
   ToneLayerSettings,
 } from '../types/editor';
+import {
+  appendNotebookPage,
+  createNotebookFromInkDocument,
+  createPdfLinkedLayer,
+  sanitizePdfLinkedMeta,
+  selectNotebookPage,
+} from '../utils/notebookModel';
 import type { CloneSourceIndicator } from '../hooks/drawing/useRetouchTool';
 import type { QuickShapePreviewState } from '../utils/quickShapeEngine';
 import { CollabPeer } from '../types/multiplayer';
@@ -68,6 +77,8 @@ import { CanvasArea } from './CanvasArea';
 import { DocumentTabBar } from './DocumentTabBar';
 import { StatusBar } from './StatusBar';
 import { DockWorkspace } from './DockWorkspace';
+import { NotebookPageNav, NotebookSourceBadge } from './NotebookPageNav';
+import { NoteinkUpgradePrompt } from './NoteinkUpgradePrompt';
 import { WorkspaceCommandHandlers } from './CommandBar';
 import type { CollabRoomOverlayProps } from './CollabRoomOverlay';
 import { ToolOptionsBar } from './ToolOptionsBar';
@@ -604,6 +615,12 @@ export interface AppShellProps {
   ) => void;
   onPlayAutoAction?: (action: AutoAction) => void;
   externalFileDropTarget?: ExternalFileDropTarget | null;
+  /**
+   * TASK-214 — live layer-state setter, used by the notebook chrome to patch
+   * `pdf-linked` layer metadata and insert PdfLinked layers. Optional so the
+   * legacy canvas path never touches it (Invariant 1).
+   */
+  onSetLayers?: React.Dispatch<React.SetStateAction<LayerItem[]>>;
   children?: React.ReactNode;
 }
 
@@ -709,6 +726,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     onSelectLayerPixels,
     onPlayAutoAction,
     externalFileDropTarget = null,
+    onSetLayers,
     children,
   }) => {
     const { t } = useI18n();
@@ -897,6 +915,140 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     const handleToggleValueCheck = useCallback(() => {
       documentStoreActions.toggleValueCheck();
     }, []);
+
+    // ---- TASK-214 Slice 3: notebook chrome (pages / PdfLinked / upgrade) ----
+    const activeDocument = useMemo(
+      () => documents.find((d) => d.id === activeDocumentId) ?? null,
+      [documents, activeDocumentId]
+    );
+    const activeNotebook: NotebookDocumentMeta | null = activeDocument?.notebook ?? null;
+    const [noteinkUpgrade, setNoteinkUpgrade] = useState<{
+      open: boolean;
+      trigger: 'page-2' | 'pdf-linked-layer' | null;
+    }>({ open: false, trigger: null });
+    // Documents where the user chose "Keep .ink" — never nag twice (§1.2).
+    const noteinkUpgradeDismissedRef = useRef<Set<string>>(new Set());
+
+    const handleUpdatePdfLinkedLayer = useCallback(
+      (layerId: string, patch: Partial<PdfLinkedMeta>) => {
+        if (!onSetLayers) return;
+        onSetLayers((prev) =>
+          prev.map((l) => {
+            if (l.id !== layerId || l.type !== 'pdf-linked') return l;
+            const base: PdfLinkedMeta = l.pdfLinked ?? {
+              sourceId: activeNotebook?.sources[0]?.id ?? '',
+              pageIndex: 0,
+              cropRect: null,
+              transform: null,
+              opacity: 1,
+              blendMode: 'normal',
+              renderBg: 'opaque',
+            };
+            const next = sanitizePdfLinkedMeta({ ...base, ...patch });
+            return next ? { ...l, pdfLinked: next } : l;
+          })
+        );
+      },
+      [onSetLayers, activeNotebook]
+    );
+
+    const handleAddPdfLinkedLayer = useCallback(() => {
+      const doc = activeDocument;
+      if (!doc) return;
+      if (!doc.notebook) {
+        // .ink document gaining a PdfLinked layer → one-way upgrade prompt (§1.2).
+        if (!noteinkUpgradeDismissedRef.current.has(doc.id)) {
+          setNoteinkUpgrade({ open: true, trigger: 'pdf-linked-layer' });
+        }
+        return;
+      }
+      const source = doc.notebook.sources[0];
+      if (!source || !onSetLayers) {
+        showToast(t('No PDF source in this notebook yet'));
+        return;
+      }
+      const layer = createPdfLinkedLayer({
+        sourceId: source.id,
+        pageIndex: doc.notebook.activePageIndex ?? 0,
+        cropRect: null,
+        transform: null,
+        opacity: 1,
+        blendMode: 'normal',
+        renderBg: 'opaque',
+      });
+      onSetLayers((prev) => {
+        // Stack above the bottom-most (paper Background) layer; the layers
+        // array is top-first, so insert at length-1.
+        const insertAt = Math.max(0, prev.length - 1);
+        return [...prev.slice(0, insertAt), layer, ...prev.slice(insertAt)];
+      });
+      setActiveLayerId(layer.id);
+      showToast(t('Linked PDF page as layer'));
+    }, [activeDocument, onSetLayers, setActiveLayerId, showToast, t]);
+
+    const handleAddNotebookPage = useCallback(() => {
+      const doc = activeDocument;
+      if (!doc) return;
+      if (!doc.notebook) {
+        // .ink document gaining page 2 → one-way upgrade prompt (§1.2).
+        if (!noteinkUpgradeDismissedRef.current.has(doc.id)) {
+          setNoteinkUpgrade({ open: true, trigger: 'page-2' });
+        }
+        return;
+      }
+      documentStoreActions.setDocuments((prev) =>
+        prev.map((d) => {
+          if (d.id !== doc.id || !d.notebook) return d;
+          const { meta } = appendNotebookPage(d.notebook, d.dimensions);
+          return { ...d, notebook: meta };
+        })
+      );
+    }, [activeDocument]);
+
+    const handleSelectNotebookPage = useCallback(
+      (index: number) => {
+        const doc = activeDocument;
+        if (!doc?.notebook) return;
+        documentStoreActions.setDocuments((prev) =>
+          prev.map((d) => {
+            if (d.id !== doc.id || !d.notebook) return d;
+            return { ...d, notebook: selectNotebookPage(d.notebook, index) };
+          })
+        );
+        // Engine page-swap lands with the storage slices (TASK-214 Slice 1–2);
+        // the frontend notebook model tracks the active page in the meantime.
+      },
+      [activeDocument]
+    );
+
+    const handleNoteinkUpgradeAccept = useCallback(() => {
+      const doc = activeDocument;
+      const trigger = noteinkUpgrade.trigger;
+      setNoteinkUpgrade({ open: false, trigger: null });
+      if (!doc) return;
+      documentStoreActions.setDocuments((prev) =>
+        prev.map((d) => {
+          if (d.id !== doc.id) return d;
+          // One-way switch: the save target flips to .noteink. The existing
+          // .ink file is never modified in place (DESIGN.md §1.2).
+          const notebook =
+            d.notebook ??
+            createNotebookFromInkDocument({ name: d.name, dimensions: d.dimensions });
+          const next: NotebookDocumentMeta =
+            trigger === 'page-2'
+              ? appendNotebookPage(notebook, d.dimensions).meta
+              : notebook;
+          return { ...d, notebook: next };
+        })
+      );
+      showToast(t('Document will save as .noteink'));
+    }, [activeDocument, noteinkUpgrade.trigger, showToast, t]);
+
+    const handleNoteinkUpgradeDismiss = useCallback(() => {
+      const doc = activeDocument;
+      if (doc) noteinkUpgradeDismissedRef.current.add(doc.id);
+      setNoteinkUpgrade({ open: false, trigger: null });
+    }, [activeDocument]);
 
     // Global touch gesture controller for palettes (2-finger palette tap, 3-finger navigator tap,
     // Limit Touch Operation on palettes, and touch-triggered Clear Layer).
@@ -1105,6 +1257,10 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         onMergeDown: handleMergeDown,
         onSelectLayerPixels,
         onTransformLayer: canvasProps.onTransformSelection,
+        // TASK-214 — PdfLinked layer controls + creation (notebook chrome).
+        onUpdatePdfLinkedLayer: hasOpenDocument ? handleUpdatePdfLinkedLayer : undefined,
+        onAddPdfLinkedLayer: hasOpenDocument ? handleAddPdfLinkedLayer : undefined,
+        pdfSourcePageCount: activeNotebook?.sources[0]?.pageCount,
         externalFileDropIndicator:
           externalFileDropTarget?.zone === 'layers'
             ? {
@@ -1187,6 +1343,9 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         onSelectLayerPixels,
         canvasProps.onTransformSelection,
         externalFileDropTarget,
+        handleUpdatePdfLinkedLayer,
+        handleAddPdfLinkedLayer,
+        activeNotebook,
       ]
     );
 
@@ -1388,6 +1547,21 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
                     </React.Suspense>
                   )}
               </div>
+
+              {/* TASK-214 — notebook page navigation / thumbnail chrome.
+                  Visible only when the document is a notebook or has >1 page
+                  (§6: single-page canvases keep the current chrome). */}
+              <NotebookPageNav
+                notebook={activeNotebook}
+                visible={
+                  hasOpenDocument &&
+                  (activeNotebook != null ||
+                    (activeDocument?.notebook?.pages.length ?? 0) > 1)
+                }
+                onSelectPage={handleSelectNotebookPage}
+                onAddPage={handleAddNotebookPage}
+                badge={<NotebookSourceBadge notebook={activeNotebook} />}
+              />
             </DockWorkspace>
           )}
         </div>
@@ -1398,6 +1572,15 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
           menuSections={menuSections}
           onOpenCollabModal={onOpenCollabModal}
           showToast={showToast}
+        />
+
+        {/* TASK-214 — one-way .ink → .noteink upgrade prompt (§1.2). */}
+        <NoteinkUpgradePrompt
+          open={noteinkUpgrade.open}
+          trigger={noteinkUpgrade.trigger}
+          documentName={activeDocument?.name}
+          onAccept={handleNoteinkUpgradeAccept}
+          onDismiss={handleNoteinkUpgradeDismiss}
         />
 
         {children}

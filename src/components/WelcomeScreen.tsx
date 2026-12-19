@@ -194,6 +194,10 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
   const [greetingIndex] = useState<number>(() =>
     Math.floor(Math.random() * GREETING_VARIANTS.length)
   );
+  // TASK-214 Slice 3 — quick-start mode switcher. Default 'canvas' keeps the
+  // 1-click blank-note path byte-identical (Invariant 1); switching to
+  // 'notebook' only changes the target format of the same 1-click action.
+  const [quickMode, setQuickMode] = useState<'canvas' | 'notebook'>('canvas');
 
   useEffect(() => {
     let isMounted = true;
@@ -222,6 +226,10 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
       backgroundColor: '#ffffff',
       colorMode: preset.colorMode,
       defaultFrequency: preset.defaultFrequency ?? 60,
+      // TASK-214 — notebook quick-start stays 1-click (no extra steps).
+      ...(quickMode === 'notebook'
+        ? { mode: 'notebook' as const, pageTemplate: 'blank' as const }
+        : {}),
     });
   };
 
@@ -572,13 +580,54 @@ export const WelcomeScreen: React.FC<WelcomeScreenProps> = ({
       <main className={`max-w-5xl w-full mx-auto flex-1 flex flex-col ${layout.containerPad} ${layout.sectionGap}`}>
         {/* 1. Quick-Start Canvas Strip */}
         <section aria-label={t('Quick-Start Canvases')} className="space-y-2.5">
-          <div className="flex items-center justify-between border-b border-ui-subtle pb-1.5">
+          <div className="flex items-center justify-between border-b border-ui-subtle pb-1.5 gap-2">
             <h2 className="text-[10.5px] font-medium uppercase tracking-[0.08em] text-ui-muted">
-              {t('Quick-Start Sheets')}
+              {quickMode === 'notebook'
+                ? t('Quick-Start Notebooks')
+                : t('Quick-Start Sheets')}
             </h2>
-            <span className="text-[10px] font-ui-mono tabular-nums text-ui-muted">
-              {t('1-click canvas')}
-            </span>
+            <div className="flex items-center gap-2">
+              {/* TASK-214 Slice 3 — Canvas vs Notebook target for the 1-click
+                  strip. Canvas remains the default (Invariant 1). */}
+              <div
+                className="inline-flex bg-ui-input border border-ui-subtle p-0.5 rounded-ui-sm gap-0.5"
+                role="tablist"
+                aria-label={t('Quick-start mode')}
+                data-testid="welcome-quick-mode-switcher"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={quickMode === 'canvas'}
+                  data-testid="welcome-mode-canvas"
+                  onClick={() => setQuickMode('canvas')}
+                  className={`px-1.5 py-0.5 rounded-ui-xs text-[9.5px] transition-colors cursor-pointer ${
+                    quickMode === 'canvas'
+                      ? 'bg-ui-control-active text-ui-primary font-medium'
+                      : 'text-ui-muted hover:text-ui-primary'
+                  }`}
+                >
+                  {t('Canvas')}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={quickMode === 'notebook'}
+                  data-testid="welcome-mode-notebook"
+                  onClick={() => setQuickMode('notebook')}
+                  className={`px-1.5 py-0.5 rounded-ui-xs text-[9.5px] transition-colors cursor-pointer ${
+                    quickMode === 'notebook'
+                      ? 'bg-ui-control-active text-ui-primary font-medium'
+                      : 'text-ui-muted hover:text-ui-primary'
+                  }`}
+                >
+                  {t('Notebook')}
+                </button>
+              </div>
+              <span className="text-[10px] font-ui-mono tabular-nums text-ui-muted">
+                {quickMode === 'notebook' ? t('1-click notebook') : t('1-click canvas')}
+              </span>
+            </div>
           </div>
 
           <div

@@ -2716,6 +2716,7 @@ export function App() {
       onSelectLayerPixels={selectionTools.handleSelectLayerPixels}
       onPlayAutoAction={handlePlayAutoAction}
       externalFileDropTarget={externalFileDrop.activeDropTarget}
+      onSetLayers={layerMgr.setLayers}
     >
       <DocumentLifecycleManager
         layers={layerMgr.layers}

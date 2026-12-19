@@ -27,6 +27,7 @@
     "ag-psd": "^31.0.2",
     "fflate": "^0.8.3",
     "lucide-react": "^1.48.0",
+    "pdf-lib": "^1.17.1",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "tailwindcss": "^4.3.3",

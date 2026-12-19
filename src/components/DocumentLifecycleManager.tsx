@@ -8,8 +8,13 @@ import {
   LayerItem,
   LoadedDocument,
   NewCanvasOptions,
+  NotebookDocumentMeta,
   sanitizeCanvasTextureSettings,
 } from '../types/editor';
+import {
+  buildNotebookMetaFromOptions,
+  createPdfLinkedLayer,
+} from '../utils/notebookModel';
 import { AppSettings, ResizeCanvasOptions } from '../types/settings';
 import { openFile } from '../utils/imageLoader';
 import {
@@ -571,12 +576,37 @@ export function useDocumentLifecycle({
         safeCanvasTexture
       );
 
+      // TASK-214 Slice 3 — notebook mode: attach the frontend `.noteink`
+      // meta (pages/sources) to the document tab. The engine still operates
+      // on one page at a time; notebook page 1 is the active canvas. The
+      // legacy canvas path (options.mode absent/'canvas') is untouched —
+      // Invariant 1: 1-click New Blank Note stays primary.
+      let notebookMeta: NotebookDocumentMeta | null = null;
+      let finalLayers: LayerItem[] = Array.isArray(initialLayers) ? initialLayers : [];
+      if (options?.mode === 'notebook') {
+        const built = buildNotebookMetaFromOptions(options);
+        notebookMeta = built.meta;
+        if (built.pdfLinkedLayerSeed) {
+          const pdfLayer = createPdfLinkedLayer(built.pdfLinkedLayerSeed, {
+            name: `${name} — PDF`,
+          });
+          // Stack the PDF page above the paper Background and below the
+          // working layer (layers array is top-first; Background is last).
+          const insertAt = Math.max(0, finalLayers.length - 1);
+          finalLayers = [
+            ...finalLayers.slice(0, insertAt),
+            pdfLayer,
+            ...finalLayers.slice(insertAt),
+          ];
+        }
+      }
+
       const newDoc: DocumentTab = {
         id: newDocId,
         name,
         dimensions: newDims,
         colorMode: safeColorMode,
-        layers: Array.isArray(initialLayers) ? initialLayers : [],
+        layers: finalLayers,
         activeLayerId: topId,
         perspectiveRuler: null,
         straightRuler: null,
@@ -584,6 +614,7 @@ export function useDocumentLifecycle({
         defaultFrequency: defaultFreq,
         canvasTexture: safeCanvasTexture,
         workTimeMs: 0,
+        notebook: notebookMeta,
       };
 
       artworkTimeTracker.initDocument(newDocId, 0);
