@@ -395,16 +395,31 @@ pub struct CommittedTileBatch {
     pub dirty_rect: RectI32,
 }
 
+/// Max size-bucket index of the WASM staging pools (`NUM_BUCKETS - 1`; bucket `i`
+/// holds `2^i`-byte buffers). Shared by [`WasmStagingPool`] and the NaturalPaint
+/// async commit pool (`natural_paint::impasto::NpStagingPool`).
+pub(crate) const STAGING_BUCKET_MAX: usize = 31;
+
 /// WASM (TASK-214 perf): size-bucket index for a staging buffer request.
 /// Bucket `i` holds buffers of size `2^i`; a request of `size` bytes maps to the
 /// smallest bucket whose capacity covers it. Pure function — unit-testable on
 /// any target (no GPU/wasm dependency). Shared with the NaturalPaint async
 /// commit pool (`natural_paint::impasto`).
+///
+/// The bucket count is derived from `u64::BITS`, NOT `usize::BITS`: on wasm32
+/// `usize` is 32 bits, and subtracting a u64 `leading_zeros` count (up to 64)
+/// from it underflows for every realistic chunk size — the wrapped index then
+/// panicked `WasmStagingPool::acquire` on every pen-up commit (real-device
+/// freeze: "index out of bounds: the len is 32 but the index is 4294967285").
 pub(crate) fn staging_bucket_for_size(size: u64) -> usize {
     if size <= 1 {
         return 0;
     }
-    (usize::BITS - (size - 1).leading_zeros()) as usize
+    // Highest set bit of (size - 1) + 1 == ceil(log2(size)).
+    let bucket = u64::BITS - (size - 1).leading_zeros();
+    // Clamp into the pool range. Real chunks are bounded far below 2^31
+    // (max 16 tiles * 256 KB = 2^22), so this is a panic guard only.
+    bucket.min(STAGING_BUCKET_MAX as u32) as usize
 }
 
 /// WASM (TASK-214 perf): bounded free-list pool of reusable `MAP_READ` staging
@@ -433,7 +448,7 @@ impl WasmStagingPool {
     /// Max pooled buffers per size bucket (bounded pool).
     const MAX_PER_BUCKET: usize = 4;
     /// Number of size buckets (0..=31; 2^31 = 2 GiB, far beyond any chunk).
-    const NUM_BUCKETS: usize = 32;
+    const NUM_BUCKETS: usize = STAGING_BUCKET_MAX + 1;
 
     fn new() -> Self {
         Self {
@@ -5400,7 +5415,7 @@ impl GpuBrushEngine {
 
 #[cfg(test)]
 mod wasm_staging_pool_tests {
-    use super::staging_bucket_for_size;
+    use super::{staging_bucket_for_size, STAGING_BUCKET_MAX};
 
     /// TASK-214 perf: the size-bucket function maps a byte request to the
     /// smallest power-of-two bucket that covers it. Verified for the tile
@@ -5433,5 +5448,50 @@ mod wasm_staging_pool_tests {
         assert_eq!(staging_bucket_for_size(2), 1);
         assert_eq!(staging_bucket_for_size(3), 2);
         assert_eq!(staging_bucket_for_size(256 * 256 * 4), 18); // 2^18 = 262144
+    }
+
+    /// Regression (real-device freeze): the bucket must be derived from u64
+    /// semantics, never `usize::BITS` — on wasm32 (32-bit `usize`) the old
+    /// formula wrapped to a huge index and panicked `WasmStagingPool::acquire`
+    /// on every pen-up commit ("len is 32 but the index is 4294967285").
+    /// The expected value is recomputed independently of the implementation.
+    #[test]
+    fn staging_bucket_stays_in_pool_range_for_all_realistic_sizes() {
+        let tile_bytes = 256 * 256 * 4;
+        let mut sizes: Vec<u64> = Vec::new();
+        for tiles in 1..=64usize {
+            sizes.push((tiles * tile_bytes) as u64);
+        }
+        for exp in 0..=31u32 {
+            sizes.push(1u64 << exp);
+            sizes.push((1u64 << exp) + 1);
+        }
+        for size in sizes {
+            let bucket = staging_bucket_for_size(size);
+            assert!(
+                bucket <= STAGING_BUCKET_MAX,
+                "bucket {bucket} out of pool range for size {size}"
+            );
+            let expected = if size <= 1 {
+                0
+            } else {
+                (64 - (size - 1).leading_zeros()) as usize
+            };
+            assert_eq!(
+                bucket,
+                expected.min(STAGING_BUCKET_MAX),
+                "wrong bucket for size {size}"
+            );
+        }
+    }
+
+    /// Sizes above 2^31 are unreachable (max chunk = 16 tiles × 256 KB = 2^22),
+    /// but must clamp into the pool range instead of panicking.
+    #[test]
+    fn staging_bucket_clamps_beyond_pool_range() {
+        assert_eq!(staging_bucket_for_size(1u64 << 31), 31);
+        assert_eq!(staging_bucket_for_size((1u64 << 31) + 1), STAGING_BUCKET_MAX);
+        assert_eq!(staging_bucket_for_size(1u64 << 40), STAGING_BUCKET_MAX);
+        assert_eq!(staging_bucket_for_size(u64::MAX), STAGING_BUCKET_MAX);
     }
 }

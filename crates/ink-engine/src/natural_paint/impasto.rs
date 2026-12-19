@@ -286,7 +286,7 @@ struct NpStagingPool {
 #[cfg(target_arch = "wasm32")]
 impl NpStagingPool {
     const MAX_PER_BUCKET: usize = 4;
-    const NUM_BUCKETS: usize = 32;
+    const NUM_BUCKETS: usize = crate::brush::sparse_stroke::STAGING_BUCKET_MAX + 1;
 
     fn new() -> Self {
         Self {
