@@ -16,7 +16,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { useDocumentLifecycle } from '../DocumentLifecycleManager';
 import { hasPdfLinkedLayers, type LayerItem, type NewCanvasOptions } from '../../types/editor';
-import { useDocumentStore } from '../../stores';
+import { useDocumentStore, useUiStore } from '../../stores';
 
 vi.mock('../../services/pdfIngest', () => ({
   ingestPdfFile: vi.fn(async () => ({
@@ -28,6 +28,15 @@ vi.mock('../../services/pdfIngest', () => ({
     title: 'seed.pdf',
     embed_mode: 'full' as const,
   })),
+}));
+
+// The generic engine opener must NEVER see a .pdf (desktop/tablet report:
+// opening a PDF on the welcome screen routed it through openFile →
+// open_ink_bytes, which rejected with "wasm engine init not started" because
+// no canvas — and therefore no engine — exists on the home screen yet).
+const mockOpenFile = vi.fn();
+vi.mock('../../utils/imageLoader', () => ({
+  openFile: (...args: unknown[]) => mockOpenFile(...args),
 }));
 
 function makeRaster(id: string, name: string, locked = false): LayerItem {
@@ -218,5 +227,61 @@ describe('TASK-214 regression — Start-from-PDF seed layer stays in UI state', 
     const newDoc = docs[docs.length - 1];
     expect(newDoc.layers).toHaveLength(2);
     expect(newDoc.notebook).toBeNull();
+  });
+});
+
+describe('TASK-214 regression — opening a .pdf routes to the notebook flow', () => {
+  beforeEach(() => {
+    mockOpenFile.mockReset();
+    mockOpenFile.mockRejectedValue(new Error('openFile must not run for .pdf'));
+  });
+
+  it('handleProcessFile(.pdf) creates a notebook and never touches the engine opener', async () => {
+    const { api, setLayers } = renderLifecycle(rasterPair(), CANVAS_DOC_ID);
+    const pdf = new File(
+      [new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34])],
+      'บันทึก.pdf',
+      { type: 'application/pdf' }
+    );
+
+    await api.handleProcessFile(pdf);
+
+    // The generic opener (openFile → open_ink_bytes) must never see a .pdf:
+    // on the welcome screen the wasm engine has not been spawned yet, so it
+    // would reject with "wasm engine init not started" (desktop report).
+    expect(mockOpenFile).not.toHaveBeenCalled();
+
+    // The proven Start-from-PDF notebook flow ran instead: PdfLinked seed in
+    // the UI layer state, a committed .noteink notebook named after the file,
+    // and the user landed in the workspace.
+    expect(setLayers).toHaveBeenCalledTimes(1);
+    const uiLayers = setLayers.mock.calls[0][0] as LayerItem[];
+    expect(hasPdfLinkedLayers(uiLayers)).toBe(true);
+    const docs = committedDocs();
+    const notebookDoc = docs[docs.length - 1];
+    expect(notebookDoc.name).toBe('บันทึก');
+    expect(notebookDoc.notebook).not.toBeNull();
+    expect(notebookDoc.layers).toHaveLength(3);
+    expect(hasPdfLinkedLayers(notebookDoc.layers)).toBe(true);
+    expect(useUiStore.getState().appView).toBe('workspace');
+  });
+
+  it('a non-PDF file still goes through the generic opener', async () => {
+    mockOpenFile.mockRejectedValue(new Error('openFile stub'));
+    const { api } = renderLifecycle(rasterPair(), CANVAS_DOC_ID);
+    // Re-point the mock at a benign resolution so the generic path can run.
+    mockOpenFile.mockResolvedValue({
+      name: 'sketch.png',
+      dimensions: { width: 1920, height: 1080, dpi: 300 },
+      colorMode: 'color',
+      layers: rasterPair(),
+    });
+    const png = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'sketch.png', {
+      type: 'image/png',
+    });
+
+    await api.handleProcessFile(png);
+
+    expect(mockOpenFile).toHaveBeenCalledTimes(1);
   });
 });

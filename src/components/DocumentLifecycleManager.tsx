@@ -1137,6 +1137,36 @@ export function useDocumentLifecycle({
         return;
       }
 
+      // TASK-214 — PDFs are notebook sources, not engine-openable containers.
+      // The generic opener below (openFile → open_ink_bytes) only understands
+      // .ink/.psd/.clip/raster formats, and on the welcome screen the wasm
+      // engine has never been spawned (no canvas mount yet), so routing a .pdf
+      // through it failed with "wasm engine init not started" (desktop + tablet
+      // report). Hand PDFs to the proven "Start from PDF" notebook flow
+      // instead: it ingests via the pdfium worker (no engine needed before the
+      // workspace mounts) and lands the user in a notebook whose page 1 is the
+      // PDF.
+      if (getExtensionLower(file.name) === '.pdf') {
+        // sanitizeDocumentStem does not know .pdf (it is not a saveable
+        // document extension), so strip it here before sanitizing.
+        const stem = sanitizeDocumentStem(file.name.replace(/\.pdf$/i, ''), 'Untitled');
+        await handleCreateNewCanvas({
+          name: stem,
+          width: 1920,
+          height: 1080,
+          dpi: 300,
+          aspectRatioPreset: '',
+          aspectRatioX: 1920,
+          aspectRatioY: 1080,
+          lockAspectRatio: false,
+          backgroundColor: '#ffffff',
+          colorMode: 'color',
+          mode: 'notebook',
+          pdfSource: { name: file.name, sizeBytes: file.size, file },
+        });
+        return;
+      }
+
       let nativeOpenedDocId: string | null = null;
       let committedNewDoc = false;
 
@@ -1408,7 +1438,7 @@ export function useDocumentLifecycle({
         }
       }
     },
-    [loadDocument, resetHistory, resetZoomAndCenter, showToast]
+    [handleCreateNewCanvas, loadDocument, resetHistory, resetZoomAndCenter, showToast]
   );
 
   const handleSelectDocument = useCallback(
