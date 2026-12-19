@@ -111,6 +111,29 @@ describe('switchNotebookPage — guards', () => {
     });
     expect(oob.switched).toBe(false);
   });
+
+  it('switches when the meta already points at the target (explicit currentIndex)', async () => {
+    // Regression: the layer-tree sync hook's meta update IS the switch
+    // trigger — by run time `notebook.activePageIndex` already equals the
+    // target. Without an explicit currentIndex the guard would treat the
+    // switch as a no-op and the page would never change (found via headless
+    // browser verification).
+    const seams = makeSeams({ createDocument: vi.fn(async () => blankSnapshot) });
+    const notebook = makeNotebook({ activePageIndex: 1 }); // meta already advanced
+    const result = await switchNotebookPage({
+      docId: 'doc-1',
+      notebook,
+      targetIndex: 1,
+      currentIndex: 0, // engine still shows page 0
+      pdfPageCount: 2,
+      pdfSourceId: 'src-1',
+      ...seams,
+    });
+    expect(result.switched).toBe(true);
+    expect(seams.serializeInk).toHaveBeenCalledWith('doc-1');
+    expect(seams.writePageInk).toHaveBeenCalledWith('doc-1', 'page-a', expect.any(Uint8Array));
+    expect(result.notebook.activePageIndex).toBe(1);
+  });
 });
 
 describe('switchNotebookPage — outgoing page persistence', () => {

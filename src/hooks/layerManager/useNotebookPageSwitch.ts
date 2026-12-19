@@ -61,6 +61,10 @@ export function useNotebookPageSwitch(ctx: LayerManagerContext): void {
           docId,
           notebook: nb,
           targetIndex: target,
+          // The meta update IS the trigger: by the time we run, the meta
+          // already points at the target. Compare against the last
+          // engine-side index instead (see switchNotebookPage.currentIndex).
+          currentIndex: lastProcessedRef.current?.index,
           pdfPageCount: pdfSource?.pageCount ?? null,
           pdfSourceId: pdfSource?.id ?? null,
           documentName: doc.name,

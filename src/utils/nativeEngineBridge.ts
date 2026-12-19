@@ -2739,11 +2739,10 @@ export async function addNativeLayer(
   insertIndex?: number,
   recordHistory: boolean = true
 ): Promise<NativeDocumentMetaSnapshot | null> {
-  if (!(await ensureNativeBridgeActive())) return null;
   // TASK-214 follow-up: await any in-flight document creation for this docId
-  // so callers can add layers immediately after resetToNewCanvas /
-  // createNativeDocument without racing the engine document into existence
-  // (mirrors getNativeDocumentState's pending-create handling).
+  // FIRST — the pending create waits for web engine readiness, so awaiting it
+  // also guarantees the engine is up before the bridge-active check below.
+  // (Mirrors getNativeDocumentState's pending-create handling.)
   const pendingCreate = inFlightCreatePromises.get(docId);
   if (pendingCreate) {
     try {
@@ -2752,6 +2751,17 @@ export async function addNativeLayer(
       // Fall through — invokeNative will surface the real error.
     }
   }
+  // Web cold-start fallback: mirror createNativeDocument — the engine spawns
+  // when the workspace mounts, which happens right after this call. Without
+  // the poll, webEngineReadyState() resolves false immediately (the mount
+  // hook has not started init yet) and the add is silently dropped — the
+  // PdfLinked seed layer then never reaches the engine ("Layer not found"
+  // on the first tile ingest).
+  if (isWebEngineMode() && !isEngineBackendActive()) {
+    const ready = await waitForWebEngineReady(15_000);
+    if (!ready) return null;
+  }
+  if (!(await ensureNativeBridgeActive())) return null;
   return invokeNative<NativeDocumentMetaSnapshot>('native_engine_add_layer', {
     docId,
     layer: toNativeLayerNodeMeta(layer),

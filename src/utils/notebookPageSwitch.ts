@@ -42,8 +42,15 @@ import {
 export interface NotebookPageSwitchParams {
   docId: string;
   notebook: NotebookDocumentMeta;
-  /** Target page index (0-based). Must differ from `notebook.activePageIndex`. */
+  /** Target page index (0-based). Must differ from the CURRENT page index. */
   targetIndex: number;
+  /**
+   * Index of the page the ENGINE currently shows. Defaults to
+   * `notebook.activePageIndex` — but callers whose meta update IS the switch
+   * trigger (the layer-tree sync hook) must pass the last engine-side index
+   * explicitly, otherwise target === current looks like a no-op.
+   */
+  currentIndex?: number;
   /** PDF source page count; `null` = no PDF source (blank pages only). */
   pdfPageCount: number | null;
   /** PDF source id (`NoteinkSourceMeta.id`) for the first-visit background. */
@@ -162,7 +169,7 @@ export async function switchNotebookPage(
   params: NotebookPageSwitchParams
 ): Promise<NotebookPageSwitchResult> {
   const { docId, notebook, targetIndex } = params;
-  const currentIndex = notebook.activePageIndex;
+  const currentIndex = params.currentIndex ?? notebook.activePageIndex;
   const currentPage = notebook.pages[currentIndex];
   const targetPage = notebook.pages[targetIndex];
 
