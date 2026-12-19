@@ -17,6 +17,7 @@ import {
   GradientMeshState,
   PenPathSession,
   ToneLayerSettings,
+  hasPdfLinkedLayers,
 } from '../types/editor';
 import {
   appendNotebookPage,
@@ -25,6 +26,11 @@ import {
   sanitizePdfLinkedMeta,
   selectNotebookPage,
 } from '../utils/notebookModel';
+import {
+  createOpfsPdfSourceProvider,
+  exportNotebookHybridPdf,
+} from '../services/hybridPdfExport';
+import { webDocumentStorage } from '../utils/webStorage/webDocumentStorage';
 import type { CloneSourceIndicator } from '../hooks/drawing/useRetouchTool';
 import type { QuickShapePreviewState } from '../utils/quickShapeEngine';
 import { CollabPeer } from '../types/multiplayer';
@@ -1050,6 +1056,57 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
       setNoteinkUpgrade({ open: false, trigger: null });
     }, [activeDocument]);
 
+    // ---- TASK-214 — Hybrid PDF export (notebook chrome action) ----
+    // Shown only when the document is a notebook or has PdfLinked layers.
+    const canExportHybridPdf =
+      hasOpenDocument && (activeNotebook != null || hasPdfLinkedLayers(layers));
+
+    const handleExportHybridPdf = useCallback(async () => {
+      const doc = activeDocument;
+      const notebook = doc?.notebook ?? null;
+      if (!doc || !notebook) {
+        showToast(t('Hybrid PDF export requires a notebook document'));
+        return;
+      }
+      try {
+        // OPFS-backed provider: real bytes from sources/pdf/<sourceId>.pdf
+        // (degraded-read fallback preserved by readPdfSourceBytes).
+        const sourceProvider = createOpfsPdfSourceProvider((sourceId) =>
+          webDocumentStorage.readPdfSourceBytes(doc.id, sourceId)
+        );
+        // The engine operates on one page at a time: the live layer state
+        // belongs to the active page; other pages export as blank + overlay.
+        const activeIdx = notebook.activePageIndex ?? 0;
+        const layersByPage = notebook.pages.map((_, i) =>
+          i === activeIdx ? layers : []
+        );
+        const result = await exportNotebookHybridPdf(notebook, layersByPage, {
+          sourceProvider,
+        });
+        // Browser file download.
+        const blob = new Blob([result.bytes as BlobPart], {
+          type: 'application/pdf',
+        });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = `${doc.name || 'notebook'}.pdf`;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        URL.revokeObjectURL(url);
+        showToast(
+          t('Hybrid PDF exported ({pages} pages)', { pages: result.pageCount })
+        );
+      } catch (err) {
+        showToast(
+          t('Hybrid PDF export failed: {reason}', {
+            reason: err instanceof Error ? err.message : String(err),
+          })
+        );
+      }
+    }, [activeDocument, layers, showToast, t]);
+
     // Global touch gesture controller for palettes (2-finger palette tap, 3-finger navigator tap,
     // Limit Touch Operation on palettes, and touch-triggered Clear Layer).
     useTouchPaletteController({
@@ -1560,6 +1617,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
                 }
                 onSelectPage={handleSelectNotebookPage}
                 onAddPage={handleAddNotebookPage}
+                onExportPdf={canExportHybridPdf ? handleExportHybridPdf : undefined}
                 badge={<NotebookSourceBadge notebook={activeNotebook} />}
               />
             </DockWorkspace>

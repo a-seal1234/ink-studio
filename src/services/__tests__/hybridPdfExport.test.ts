@@ -12,6 +12,7 @@ import {
   DEFAULT_PDF_PAGE_WIDTH,
   HybridPdfExportError,
   buildNotebookHybridPdfInput,
+  createOpfsPdfSourceProvider,
   exportHybridPdf,
   exportNotebookHybridPdf,
   type PdfSourceProvider,
@@ -266,5 +267,119 @@ describe('notebook wiring seam', () => {
     expect(input.pages.every((p) => p.source === null)).toBe(true);
     const result = await exportHybridPdf(input);
     expect(result.pageCount).toBe(2);
+  });
+});
+describe('TASK-214 — OPFS PdfSourceProvider wiring', () => {
+  const rasterLayer: LayerItem = {
+    id: 'l1',
+    name: 'Layer 1',
+    type: 'raster',
+    visible: true,
+    opacity: 1,
+    blendMode: 'normal',
+    locked: false,
+    parentId: null,
+  };
+
+  function makeNotebook(): NotebookDocumentMeta {
+    return {
+      format: 'noteink-v1',
+      schema_version: 1,
+      name: 'OPFS Export',
+      pages: [
+        { id: 'p1', dimensions: { width: 595, height: 842, dpi: 72 }, ink: 'layers/p1.json' },
+      ],
+      sources: [
+        {
+          id: 'src-opfs',
+          kind: 'pdf',
+          path: 'sources/pdf/src-opfs.pdf',
+          embed_mode: 'full',
+          pageCount: 1,
+        },
+      ],
+      activePageIndex: 0,
+    };
+  }
+
+  it('createOpfsPdfSourceProvider reads real bytes through the storage helper', async () => {
+    const sourceBytes = await makeSourcePdf(595, 842);
+    const readCalls: string[] = [];
+    // Fake of webDocumentStorage.readPdfSourceBytes: records the sourceId and
+    // returns the stored bytes (null for unknown sources, like the real one).
+    const fakeReader = async (sourceId: string): Promise<Uint8Array | null> => {
+      readCalls.push(sourceId);
+      return sourceId === 'src-opfs' ? sourceBytes : null;
+    };
+    const provider = createOpfsPdfSourceProvider(fakeReader);
+
+    const pdfLayer: LayerItem = {
+      ...rasterLayer,
+      id: 'pdf-1',
+      type: 'pdf-linked',
+      pdfLinked: {
+        sourceId: 'src-opfs',
+        pageIndex: 0,
+        cropRect: null,
+        renderBg: 'opaque',
+      },
+    };
+
+    const input = await buildNotebookHybridPdfInput(makeNotebook(), [[pdfLayer]], {
+      sourceProvider: provider,
+    });
+
+    // The provider asked the storage helper for the exact sourceId.
+    expect(readCalls).toEqual(['src-opfs']);
+    // The page now embeds the real source bytes.
+    expect(input.pages[0].source).not.toBeNull();
+    expect(Array.from(input.pages[0].source!.bytes)).toEqual(Array.from(sourceBytes));
+    expect(input.pages[0].source!.pageIndex).toBe(0);
+  });
+
+  it('unknown sources resolve to null → blank-page fallback (no crash)', async () => {
+    const provider = createOpfsPdfSourceProvider(async () => null);
+    const pdfLayer: LayerItem = {
+      ...rasterLayer,
+      id: 'pdf-missing',
+      type: 'pdf-linked',
+      pdfLinked: {
+        sourceId: 'src-gone',
+        pageIndex: 0,
+        cropRect: null,
+        renderBg: 'opaque',
+      },
+    };
+    const input = await buildNotebookHybridPdfInput(makeNotebook(), [[pdfLayer]], {
+      sourceProvider: provider,
+    });
+    expect(input.pages[0].source).toBeNull();
+  });
+
+  it('exportNotebookHybridPdf with the OPFS provider returns valid PDF bytes', async () => {
+    const sourceBytes = await makeSourcePdf(595, 842);
+    const provider = createOpfsPdfSourceProvider(async (sourceId) =>
+      sourceId === 'src-opfs' ? sourceBytes : null
+    );
+    const pdfLayer: LayerItem = {
+      ...rasterLayer,
+      id: 'pdf-1',
+      type: 'pdf-linked',
+      pdfLinked: {
+        sourceId: 'src-opfs',
+        pageIndex: 0,
+        cropRect: null,
+        renderBg: 'opaque',
+      },
+    };
+    const result = await exportNotebookHybridPdf(makeNotebook(), [[pdfLayer]], {
+      sourceProvider: provider,
+    });
+    expect(result.pageCount).toBe(1);
+    expect(result.fallbackPageIndices).toEqual([]);
+    // Valid PDF: starts with the %PDF magic header.
+    const header = String.fromCharCode(...Array.from(result.bytes.slice(0, 5)));
+    expect(header).toBe('%PDF-');
+    expect(result.bytes.byteLength).toBeGreaterThan(0);
   });
 });

@@ -15,6 +15,7 @@ import {
   buildNotebookMetaFromOptions,
   createPdfLinkedLayer,
 } from '../utils/notebookModel';
+import { ingestPdfFile, type PdfIngestSourceMeta } from '../services/pdfIngest';
 import { AppSettings, ResizeCanvasOptions } from '../types/settings';
 import { openFile } from '../utils/imageLoader';
 import {
@@ -503,7 +504,7 @@ export function useDocumentLifecycle({
   );
 
   const handleCreateNewCanvas = useCallback(
-    (options: NewCanvasOptions) => {
+    async (options: NewCanvasOptions) => {
       if (useUiStore.getState().isResizeCanvasModalOpen) {
         uiStoreActions.setResizeCanvasModalOpen(false);
       }
@@ -576,6 +577,30 @@ export function useDocumentLifecycle({
         safeCanvasTexture
       );
 
+      // TASK-214 — "Start from PDF" wiring: the ONLY async step in document
+      // creation. Blank canvas / blank notebook paths never await anything
+      // (Invariant 1: 1-click New Blank Note stays synchronous and fast).
+      // The picked File is streamed into `sources/pdf/<sourceId>.pdf` via the
+      // chunked ingest; on failure NO document is created (no half-broken
+      // state) and the toast carries the reason.
+      let pdfIngestResult: PdfIngestSourceMeta | null = null;
+      if (options?.mode === 'notebook' && options?.pdfSource?.file) {
+        try {
+          pdfIngestResult = await ingestPdfFile({
+            docId: newDocId,
+            file: options.pdfSource.file,
+            title: options.pdfSource.name,
+          });
+        } catch (err) {
+          showToast(
+            t('PDF ingest failed: {reason}', {
+              reason: err instanceof Error ? err.message : String(err),
+            })
+          );
+          return;
+        }
+      }
+
       // TASK-214 Slice 3 — notebook mode: attach the frontend `.noteink`
       // meta (pages/sources) to the document tab. The engine still operates
       // on one page at a time; notebook page 1 is the active canvas. The
@@ -584,7 +609,13 @@ export function useDocumentLifecycle({
       let notebookMeta: NotebookDocumentMeta | null = null;
       let finalLayers: LayerItem[] = Array.isArray(initialLayers) ? initialLayers : [];
       if (options?.mode === 'notebook') {
-        const built = buildNotebookMetaFromOptions(options);
+        const built = buildNotebookMetaFromOptions(options, {
+          // Real ingest result is authoritative: the PdfLinked seed layer
+          // references the stored sourceId, with sha256/pageCount recorded.
+          sourceId: pdfIngestResult?.id,
+          sha256: pdfIngestResult?.sha256,
+          pageCount: pdfIngestResult?.pageCount,
+        });
         notebookMeta = built.meta;
         if (built.pdfLinkedLayerSeed) {
           const pdfLayer = createPdfLinkedLayer(built.pdfLinkedLayerSeed, {

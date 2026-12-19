@@ -139,7 +139,7 @@ export function createNoteinkSourceMeta(options: {
  */
 export function buildNotebookMetaFromOptions(
   options: Pick<NewCanvasOptions, 'name' | 'width' | 'height' | 'dpi' | 'pageTemplate' | 'pdfSource'>,
-  extras: { pageCount?: number; sha256?: string } = {}
+  extras: { pageCount?: number; sha256?: string; sourceId?: string } = {}
 ): { meta: NotebookDocumentMeta; pdfLinkedLayerSeed: PdfLinkedMeta | null } {
   const name =
     typeof options.name === 'string' && options.name.trim()
@@ -157,6 +157,10 @@ export function buildNotebookMetaFromOptions(
 
   if (options.pdfSource) {
     const source = createNoteinkSourceMeta({
+      // TASK-214 wiring: when a real chunked ingest ran, its generated
+      // sourceId is authoritative — the PdfLinked seed must reference it so
+      // the layer resolves against the stored `sources/pdf/<sourceId>.pdf`.
+      id: extras.sourceId,
       title: options.pdfSource.name,
       pageCount: extras.pageCount,
       sha256: extras.sha256,

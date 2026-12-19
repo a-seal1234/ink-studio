@@ -508,6 +508,19 @@ export class WebDocumentStorage {
   }
 
   /**
+   * TASK-214 — read a whole multi-source PDF (`sources/pdf/<sourceId>.pdf`).
+   * Built on the same byte-range path as {@link readPdfRange}, so the TASK-210
+   * degraded-read fallback (async `File.slice` while another tab holds the
+   * write lock) is preserved. Returns `null` when the source does not exist
+   * or is empty — callers treat that as "unknown source".
+   */
+  async readPdfSourceBytes(docId: string, sourceId: string): Promise<Uint8Array | null> {
+    const size = await this.getPdfSize(docId, sourceId);
+    if (size === null || size <= 0) return null;
+    return this.readPdfRange(docId, 0, size, sourceId);
+  }
+
+  /**
    * TASK-214 — append one chunk of a multi-source PDF at EOF (chunked
    * `File.slice` ingest, TASK-210 pattern). Creates the file when absent;
    * requires the document write lock (surfaces WebStorageLockConflictError

@@ -13,7 +13,7 @@
  */
 
 import React from 'react';
-import { ChevronLeft, FilePlus, FileText } from 'lucide-react';
+import { ChevronLeft, FileDown, FilePlus, FileText } from 'lucide-react';
 import type { NoteinkPageMeta, NotebookDocumentMeta } from '../types/editor';
 import { useI18n } from '../i18n';
 
@@ -23,6 +23,11 @@ export interface NotebookPageNavProps {
   visible: boolean;
   onSelectPage?: (index: number) => void;
   onAddPage?: () => void;
+  /**
+   * TASK-214 — Hybrid PDF export action. Provided only when the document is
+   * a notebook or has PdfLinked layers (caller-computed); absent = hidden.
+   */
+  onExportPdf?: () => void;
   /** Optional trailing badge (e.g. the linked-PDF source badge). */
   badge?: React.ReactNode;
   className?: string;
@@ -57,6 +62,7 @@ export const NotebookPageNav: React.FC<NotebookPageNavProps> = ({
   visible,
   onSelectPage,
   onAddPage,
+  onExportPdf,
   badge,
   className = '',
 }) => {
@@ -154,6 +160,19 @@ export const NotebookPageNav: React.FC<NotebookPageNavProps> = ({
           className="w-6 h-6 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer shrink-0"
         >
           <FilePlus className="w-3.5 h-3.5" />
+        </button>
+      )}
+
+      {onExportPdf && (
+        <button
+          type="button"
+          data-testid="notebook-export-pdf"
+          onClick={onExportPdf}
+          title={t('Export Hybrid PDF')}
+          aria-label={t('Export Hybrid PDF')}
+          className="w-6 h-6 rounded-ui-xs flex items-center justify-center text-ui-muted hover:text-ui-primary hover:bg-ui-control-hover transition-colors cursor-pointer shrink-0"
+        >
+          <FileDown className="w-3.5 h-3.5" />
         </button>
       )}
     </div>

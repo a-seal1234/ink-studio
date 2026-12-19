@@ -272,6 +272,49 @@ describe('webStorage — per-source byte-range streaming', () => {
   });
 });
 
+describe('webStorage — TASK-214 readPdfSourceBytes (whole-file source read)', () => {
+  it('reads the full bytes of a stored source PDF', async () => {
+    const root = new FakeOpfsDir('opfs-root');
+    const storage = createWebDocumentStorage({ client: makeStore(new FakeLockManager(), root) });
+    const pdfA = patternBytes(4096, 251);
+    await storage.writePdf('doc-full', pdfA, 'src-a');
+
+    const bytes = await storage.readPdfSourceBytes('doc-full', 'src-a');
+    expect(bytes).not.toBeNull();
+    expect(Array.from(bytes!)).toEqual(Array.from(pdfA));
+  });
+
+  it('returns null for a missing or empty source (unknown-source signal)', async () => {
+    const root = new FakeOpfsDir('opfs-root');
+    const storage = createWebDocumentStorage({ client: makeStore(new FakeLockManager(), root) });
+    await storage.writePdf('doc-full', patternBytes(100, 251), 'src-empty');
+    await storage.truncatePdfSource('doc-full', 'src-empty');
+
+    // Never-written source → null (no crash).
+    expect(await storage.readPdfSourceBytes('doc-full', 'src-zzz')).toBeNull();
+    // Truncated-to-zero source → null.
+    expect(await storage.readPdfSourceBytes('doc-full', 'src-empty')).toBeNull();
+  });
+
+  it('preserves the TASK-210 degraded read while another tab holds the lock', async () => {
+    const locks = new FakeLockManager();
+    const root = new FakeOpfsDir('opfs-root');
+    const tabA = createWebDocumentStorage({ client: makeStore(locks, root) });
+    const tabB = createWebDocumentStorage({ client: makeStore(locks, root) });
+    const pdf = patternBytes(2048, 251);
+    await tabA.saveDocument('doc-deg-full', {
+      manifest: { v: 1 },
+      pdfSources: { 'src-a': pdf },
+    });
+
+    // Tab B reads the WHOLE source through the degraded async slice path
+    // while tab A holds the document write lock (never crashes, correct bytes).
+    const bytes = await tabB.readPdfSourceBytes('doc-deg-full', 'src-a');
+    expect(bytes).not.toBeNull();
+    expect(Array.from(bytes!)).toEqual(Array.from(pdf));
+  });
+});
+
 describe('webStorage — TASK-210 degraded read for multi-source PDFs', () => {
   it('a second tab streams source ranges while the first holds the lock', async () => {
     const locks = new FakeLockManager();

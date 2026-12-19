@@ -98,6 +98,24 @@ export interface PdfSourceProvider {
   getSourceBytes(sourceId: string): Promise<Uint8Array | null>;
 }
 
+/**
+ * TASK-214 — OPFS-backed `PdfSourceProvider` factory. Resolves ingested
+ * source bytes from `sources/pdf/<sourceId>.pdf` through the storage
+ * facade's whole-file reader (`webDocumentStorage.readPdfSourceBytes`, which
+ * preserves the TASK-210 degraded-read fallback). The factory stays
+ * storage-agnostic: the UI passes the real reader, tests inject a fake.
+ */
+export function createOpfsPdfSourceProvider(
+  readBytes: (sourceId: string) => Promise<Uint8Array | null>
+): PdfSourceProvider {
+  return {
+    // The synchronous hint is optimistic; `getSourceBytes` returning null is
+    // the authoritative "unknown source" signal (the size map is async).
+    hasSource: () => true,
+    getSourceBytes: readBytes,
+  };
+}
+
 export class HybridPdfExportError extends Error {
   constructor(message: string, readonly cause?: unknown) {
     super(message);
