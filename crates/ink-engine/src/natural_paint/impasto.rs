@@ -272,11 +272,62 @@ pub struct CommittedNaturalPaintBatch {
     pub impasto_tiles: Vec<(TileCoord, Vec<u8>, u64)>,
 }
 
+/// WASM (TASK-214 perf): bounded free-list pool of reusable `MAP_READ` staging
+/// buffers for the NaturalPaint async commit path. Mirrors the sparse-stroke
+/// `WasmStagingPool`: acquire/release by size bucket, bounded per bucket, with
+/// `created`/`reused` instrumentation counters.
+#[cfg(target_arch = "wasm32")]
+struct NpStagingPool {
+    free: Vec<Vec<wgpu::Buffer>>,
+    created: u64,
+    reused: u64,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl NpStagingPool {
+    const MAX_PER_BUCKET: usize = 4;
+    const NUM_BUCKETS: usize = 32;
+
+    fn new() -> Self {
+        Self {
+            free: vec![Vec::new(); Self::NUM_BUCKETS],
+            created: 0,
+            reused: 0,
+        }
+    }
+
+    /// Acquire a staging buffer of at least `size` bytes (recycled or fresh).
+    fn acquire(&mut self, device: &wgpu::Device, size: u64, label: &str) -> (wgpu::Buffer, usize) {
+        let bucket = crate::brush::sparse_stroke::staging_bucket_for_size(size);
+        if let Some(buf) = self.free[bucket].pop() {
+            self.reused += 1;
+            return (buf, bucket);
+        }
+        self.created += 1;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: 1u64 << bucket,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        (buf, bucket)
+    }
+
+    /// Return a staging buffer to the pool after `unmap()` (destroys on overflow).
+    fn release(&mut self, buf: wgpu::Buffer, bucket: usize) {
+        if self.free[bucket].len() < Self::MAX_PER_BUCKET {
+            self.free[bucket].push(buf);
+        } else {
+            buf.destroy();
+        }
+    }
+}
+
 /// WASM (TASK-208 follow-up): one submitted NaturalPaint commit chunk awaiting its
 /// non-blocking `map_async` readback — mirrors the sparse-stroke `PendingWasmChunk`:
 /// the callback flips an `AtomicBool` and records the result in a `Mutex`, so polling
 /// never consumes and a chunk stays queued until its maps resolve. Each chunk owns
-/// FRESH staging buffers, so consecutive commits never contend.
+/// pooled staging buffers (TASK-214 perf), so consecutive commits never contend.
 #[cfg(target_arch = "wasm32")]
 struct AsyncCommitChunk {
     color_read_bytes: u64,
@@ -287,7 +338,11 @@ struct AsyncCommitChunk {
     dst_color_slots: Vec<u32>,
     dst_height_slots: Vec<u32>,
     color_staging: wgpu::Buffer,
+    /// Size bucket of the color staging buffer (for pool release).
+    color_staging_bucket: usize,
     height_staging: Option<wgpu::Buffer>,
+    /// Size bucket of the height staging buffer (for pool release).
+    height_staging_bucket: usize,
     ready_c: Arc<AtomicBool>,
     result_c: Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>>,
     ready_h: Option<Arc<AtomicBool>>,
@@ -399,6 +454,10 @@ pub struct NaturalPaintTilePools {
     /// WASM (TASK-208 follow-up): deferred NaturalPaint commits awaiting async readback.
     #[cfg(target_arch = "wasm32")]
     pending_np_commits: std::collections::VecDeque<PendingNaturalPaintCommit>,
+    /// WASM (TASK-214 perf): bounded free-list pool of reusable staging buffers
+    /// for the async commit path (replaces per-chunk create/destroy).
+    #[cfg(target_arch = "wasm32")]
+    np_staging_pool: NpStagingPool,
     np_commit_seq: u64,
 
     capacity: u32,
@@ -667,6 +726,8 @@ impl NaturalPaintTilePools {
             commit_rb_idx: 0,
             #[cfg(target_arch = "wasm32")]
             pending_np_commits: std::collections::VecDeque::new(),
+            #[cfg(target_arch = "wasm32")]
+            np_staging_pool: NpStagingPool::new(),
             np_commit_seq: 0,
             capacity: cap,
             atlas_gen: 1,
@@ -3406,22 +3467,18 @@ impl NaturalPaintTilePools {
             .as_ref()
             .expect("commit_rgba8_storage");
 
-        // Fresh staging per chunk (TASK-207 rule): consecutive commits never contend.
-        let color_staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ink-np-async-color-staging"),
-            size: color_read_bytes,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let height_staging = if commit_impasto {
-            Some(device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("ink-np-async-height-staging"),
-                size: height_read_bytes,
-                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                mapped_at_creation: false,
-            }))
+        // Pooled staging per chunk (TASK-207/214 perf): consecutive commits never
+        // contend; buffers are recycled from the size-bucket free list.
+        let (color_staging, color_staging_bucket) = self
+            .np_staging_pool
+            .acquire(device, color_read_bytes, "ink-np-async-color-staging");
+        let (height_staging, height_staging_bucket) = if commit_impasto {
+            let (buf, bucket) = self
+                .np_staging_pool
+                .acquire(device, height_read_bytes, "ink-np-async-height-staging");
+            (Some(buf), bucket)
         } else {
-            None
+            (None, 0)
         };
 
         // 1. Single batched compute pass (16 tiles per dispatch, pure 2D) for GPU Bayer-dithered RGBA8 pack
@@ -3581,7 +3638,9 @@ impl NaturalPaintTilePools {
             dst_color_slots,
             dst_height_slots,
             color_staging,
+            color_staging_bucket,
             height_staging,
+            height_staging_bucket,
             ready_c,
             result_c,
             ready_h,
@@ -3691,6 +3750,13 @@ impl NaturalPaintTilePools {
             ) {
                 tile_pool.invalidate_layer(&pending.doc_id, &pending.layer_id);
                 return Some((pending.seq, Err(err)));
+            }
+            // TASK-214 perf: return the (now unmapped) staging buffers to the
+            // pool instead of leaking them; bounded free-list destroys overflow.
+            self.np_staging_pool
+                .release(fl.color_staging, fl.color_staging_bucket);
+            if let Some(hs) = fl.height_staging {
+                self.np_staging_pool.release(hs, fl.height_staging_bucket);
             }
         }
         // All chunks drained?

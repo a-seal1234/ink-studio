@@ -395,20 +395,100 @@ pub struct CommittedTileBatch {
     pub dirty_rect: RectI32,
 }
 
+/// WASM (TASK-214 perf): size-bucket index for a staging buffer request.
+/// Bucket `i` holds buffers of size `2^i`; a request of `size` bytes maps to the
+/// smallest bucket whose capacity covers it. Pure function — unit-testable on
+/// any target (no GPU/wasm dependency). Shared with the NaturalPaint async
+/// commit pool (`natural_paint::impasto`).
+pub(crate) fn staging_bucket_for_size(size: u64) -> usize {
+    if size <= 1 {
+        return 0;
+    }
+    (usize::BITS - (size - 1).leading_zeros()) as usize
+}
+
+/// WASM (TASK-214 perf): bounded free-list pool of reusable `MAP_READ` staging
+/// buffers. Replaces the per-chunk `device.create_buffer` + `destroy` cycle with
+/// acquire/release by size bucket: consecutive commits of similar tile counts
+/// recycle buffers instead of allocating/freeing GPU memory every stroke.
+///
+/// Invariants:
+/// - A buffer is only handed out when it sits in the free list (never double-
+///   mapped); it is returned immediately after `unmap()` in the drain path.
+/// - Each bucket is capped at [`WasmStagingPool::MAX_PER_BUCKET`]; overflow
+///   buffers are destroyed (bounded memory, no unbounded growth).
+/// - `created` / `reused` are instrumentation counters proving reuse.
+#[cfg(target_arch = "wasm32")]
+struct WasmStagingPool {
+    /// Free buffers indexed by size bucket (bucket `i` holds `2^i`-byte buffers).
+    free: Vec<Vec<wgpu::Buffer>>,
+    /// Total buffers ever created (instrumentation).
+    created: u64,
+    /// Total buffers handed out from the free list (instrumentation).
+    reused: u64,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl WasmStagingPool {
+    /// Max pooled buffers per size bucket (bounded pool).
+    const MAX_PER_BUCKET: usize = 4;
+    /// Number of size buckets (0..=31; 2^31 = 2 GiB, far beyond any chunk).
+    const NUM_BUCKETS: usize = 32;
+
+    fn new() -> Self {
+        Self {
+            free: vec![Vec::new(); Self::NUM_BUCKETS],
+            created: 0,
+            reused: 0,
+        }
+    }
+
+    /// Acquire a staging buffer of at least `size` bytes. Recycles from the
+    /// free list when available; otherwise creates a new `2^bucket`-byte buffer.
+    fn acquire(&mut self, device: &wgpu::Device, size: u64) -> (wgpu::Buffer, usize) {
+        let bucket = staging_bucket_for_size(size);
+        if let Some(buf) = self.free[bucket].pop() {
+            self.reused += 1;
+            return (buf, bucket);
+        }
+        self.created += 1;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ink-tile-commit-rgba8-wasm-readback"),
+            size: 1u64 << bucket,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        (buf, bucket)
+    }
+
+    /// Return a staging buffer to the pool after `unmap()`. Destroys it when
+    /// the bucket is full (bounded pool).
+    fn release(&mut self, buf: wgpu::Buffer, bucket: usize) {
+        if self.free[bucket].len() < Self::MAX_PER_BUCKET {
+            self.free[bucket].push(buf);
+        } else {
+            buf.destroy();
+        }
+    }
+}
+
 /// WASM (TASK-207): one submitted commit chunk awaiting its non-blocking `map_async`
 /// readback.
 ///
 /// `ready` is set by the `map_async` callback when the JS event loop resolves the promise
 /// (which can only happen between Rust executions on the main thread);
 /// `EngineCore::poll_pending_wasm_commits` polls these every frame and drains them once
-/// ready. Never blocks: no OS thread, no `std::thread::sleep`. Each chunk owns a FRESH
-/// staging buffer, so consecutive commits (rapid back-to-back strokes) never contend.
+/// ready. Never blocks: no OS thread, no `std::thread::sleep`. Each chunk owns a
+/// pooled staging buffer (TASK-214 perf), so consecutive commits (rapid back-to-back
+/// strokes) never contend.
 #[cfg(target_arch = "wasm32")]
 struct PendingWasmChunk {
     commit_id: u64,
     doc_key: u32,
     layer_key: u32,
     staging: wgpu::Buffer,
+    /// Size bucket the staging buffer belongs to (for pool release).
+    staging_bucket: usize,
     total_readback_bytes: u64,
     ready: Arc<AtomicBool>,
     result: Arc<Mutex<Option<Result<(), wgpu::BufferAsyncError>>>>,
@@ -582,6 +662,10 @@ pub struct GpuBrushEngine {
     /// WASM (TASK-207): true when the most recent commit call actually submitted chunk(s).
     #[cfg(target_arch = "wasm32")]
     wasm_last_commit_submitted: bool,
+    /// WASM (TASK-214 perf): bounded free-list pool of reusable `MAP_READ` staging
+    /// buffers (replaces per-chunk create/destroy with acquire/release by size bucket).
+    #[cfg(target_arch = "wasm32")]
+    wasm_staging_pool: WasmStagingPool,
 }
 
 impl GpuBrushEngine {
@@ -1142,6 +1226,8 @@ impl GpuBrushEngine {
             last_wasm_commit_id: 0,
             #[cfg(target_arch = "wasm32")]
             wasm_last_commit_submitted: false,
+            #[cfg(target_arch = "wasm32")]
+            wasm_staging_pool: WasmStagingPool::new(),
         }
     }
 
@@ -4727,19 +4813,15 @@ impl GpuBrushEngine {
 
             #[cfg(target_arch = "wasm32")]
             {
-                // WASM (TASK-207): fresh staging buffer per chunk + non-blocking
+                // WASM (TASK-207/214 perf): pooled staging buffer + non-blocking
                 // `map_async`. The callback only records the result and flips an
                 // `AtomicBool`; it fires on the JS event loop (between Rust executions),
                 // and `EngineCore::poll_pending_wasm_commits` drains ready chunks once per
-                // frame. No thread, no sleep; each commit owns its staging buffer, so a
-                // second stroke can start immediately even while the first one's readback
-                // is still in flight.
-                let staging = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("ink-tile-commit-rgba8-wasm-readback"),
-                    size: total_readback_bytes,
-                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                });
+                // frame. No thread, no sleep; each commit owns its staging buffer (recycled
+                // from the size-bucket pool), so a second stroke can start immediately even
+                // while the first one's readback is still in flight.
+                let (staging, staging_bucket) =
+                    self.wasm_staging_pool.acquire(device, total_readback_bytes);
                 encoder.copy_buffer_to_buffer(
                     &self.commit_rgba8_storage_buf,
                     0,
@@ -4782,6 +4864,7 @@ impl GpuBrushEngine {
                     doc_key,
                     layer_key,
                     staging,
+                    staging_bucket,
                     total_readback_bytes,
                     ready,
                     result,
@@ -4968,7 +5051,10 @@ impl GpuBrushEngine {
             for s in chunk.chunk_pins {
                 gpu_pool.unpin_slot(s);
             }
-            chunk.staging.destroy();
+            // TASK-214 perf: return the staging buffer to the pool instead of
+            // destroying it (bounded free-list; overflow buffers are destroyed).
+            self.wasm_staging_pool
+                .release(chunk.staging, chunk.staging_bucket);
 
             // Fold the chunk into its commit group; emit the group once it is complete.
             if let Some(gi) = group_idx {
@@ -5309,5 +5395,43 @@ impl GpuBrushEngine {
             .saturating_add(self.resolved_pool.allocated_vram_bytes())
             .saturating_add(commit_bytes)
             .saturating_add(self.natural_paint.pools.allocated_vram_bytes())
+    }
+}
+
+#[cfg(test)]
+mod wasm_staging_pool_tests {
+    use super::staging_bucket_for_size;
+
+    /// TASK-214 perf: the size-bucket function maps a byte request to the
+    /// smallest power-of-two bucket that covers it. Verified for the tile
+    /// commit sizes this engine actually produces (1..64 tiles × 256 KB).
+    #[test]
+    fn staging_bucket_covers_requested_size() {
+        let tile_bytes = 256 * 256 * 4; // TILE_SIZE^2 * RGBA8
+        for tiles in 1..=64usize {
+            let size = (tiles * tile_bytes) as u64;
+            let bucket = staging_bucket_for_size(size);
+            assert!(
+                (1u64 << bucket) >= size,
+                "bucket {bucket} ({} bytes) < requested {size}",
+                1u64 << bucket
+            );
+            // Smallest covering bucket: one step down must NOT cover.
+            if bucket > 0 {
+                assert!(
+                    (1u64 << (bucket - 1)) < size,
+                    "bucket {bucket} is not minimal for {size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn staging_bucket_edge_cases() {
+        assert_eq!(staging_bucket_for_size(0), 0);
+        assert_eq!(staging_bucket_for_size(1), 0);
+        assert_eq!(staging_bucket_for_size(2), 1);
+        assert_eq!(staging_bucket_for_size(3), 2);
+        assert_eq!(staging_bucket_for_size(256 * 256 * 4), 18); // 2^18 = 262144
     }
 }
