@@ -22,6 +22,7 @@ import {
   type PdfRendererClient,
   type PdfRenderedTile,
 } from '../services/pdf';
+import { uploadPdfTileToEngine, type PdfUploadRect } from '../services/pdf/pdfEngineUpload';
 import { formatArtboardTransform } from './canvasArea/types';
 
 export interface PdfLinkedOverlayProps {
@@ -147,9 +148,17 @@ const PdfLinkedTileCanvas: React.FC<PdfLinkedTileCanvasProps> = ({
   // non-intrusive error badge instead (pointer-events stay off — drawing is
   // never blocked by the badge).
   const [renderError, setRenderError] = useState<string | null>(null);
+  // TASK-214 follow-up (task 2): last engine-uploaded rect, so a dimension
+  // change (page switch) clears stale tiles before re-uploading.
+  const lastUploadRectRef = useRef<PdfUploadRect | null>(null);
 
   const renderBg = meta.renderBg === 'transparent' ? 'transparent' : 'opaque';
   const cropKey = meta.cropRect ? meta.cropRect.join(',') : 'full';
+  // TASK-214 follow-up (task 2): full-page layers without a transform are
+  // engine-eligible — the engine compositor renders them 1:1 full-bleed UNDER
+  // the ink layers (no opaque DOM canvas over the WebGPU canvas). Cropped or
+  // transformed snippet layers keep the legacy DOM canvas path.
+  const engineEligible = !meta.cropRect && !meta.transform;
 
   useEffect(() => {
     let cancelled = false;
@@ -163,18 +172,58 @@ const PdfLinkedTileCanvas: React.FC<PdfLinkedTileCanvasProps> = ({
 
     void client
       .renderTile(docId, req)
-      .then((tile: PdfRenderedTile) => {
+      .then(async (tile: PdfRenderedTile) => {
         if (cancelled) return;
         setRenderError(null);
-        const canvas = canvasRef.current;
-        if (canvas) {
-          if (canvas.width !== tile.width) canvas.width = tile.width;
-          if (canvas.height !== tile.height) canvas.height = tile.height;
-          const ctx = canvas.getContext('2d');
-          if (ctx && typeof ImageData !== 'undefined') {
-            const clamped = new Uint8ClampedArray(tile.rgba.byteLength);
-            clamped.set(tile.rgba);
-            ctx.putImageData(new ImageData(clamped, tile.width, tile.height), 0, 0);
+        if (engineEligible) {
+          // Engine upload path (TASK-214 task 2): resample the tile to the
+          // page rect and ingest it into the engine's PdfLinked layer. The
+          // DOM container stays transparent — the engine draws the PDF under
+          // the ink, so strokes are never occluded.
+          try {
+            const result = await uploadPdfTileToEngine({
+              docId,
+              layerId: layer.id,
+              tile,
+              target: {
+                x: 0,
+                y: 0,
+                width: dimensions.width,
+                height: dimensions.height,
+              },
+              previous: lastUploadRectRef.current,
+              isCancelled: () => cancelled,
+            });
+            if (cancelled) return;
+            if (result.status === 'uploaded') {
+              lastUploadRectRef.current = result.rect;
+            } else if (result.status === 'engine-inactive') {
+              // Bounded engine-ready wait expired — surface it; a later
+              // zoom-tier change (or remount) retries the upload.
+              setRenderError('engine backend not ready — PDF upload deferred');
+            }
+            // 'skipped-no-canvas' (jsdom tests): tile rendered, nothing to upload.
+          } catch (err) {
+            if (cancelled) return;
+            const message = formatPdfTileErrorMessage(err);
+            console.error(
+              `[PdfLinkedOverlay] engine upload failed (doc=${docId} layer=${layer.id} page=${meta.pageIndex} zoomTier=${zoomTier}):`,
+              err
+            );
+            setRenderError(message);
+          }
+        } else {
+          // Legacy DOM path (cropped/transformed snippet layers).
+          const canvas = canvasRef.current;
+          if (canvas) {
+            if (canvas.width !== tile.width) canvas.width = tile.width;
+            if (canvas.height !== tile.height) canvas.height = tile.height;
+            const ctx = canvas.getContext('2d');
+            if (ctx && typeof ImageData !== 'undefined') {
+              const clamped = new Uint8ClampedArray(tile.rgba.byteLength);
+              clamped.set(tile.rgba);
+              ctx.putImageData(new ImageData(clamped, tile.width, tile.height), 0, 0);
+            }
           }
         }
         setTileMeta({
@@ -203,7 +252,20 @@ const PdfLinkedTileCanvas: React.FC<PdfLinkedTileCanvasProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [client, docId, meta.sourceId, meta.pageIndex, cropKey, zoomTier, renderBg, onPageSizeResolved]);
+  }, [
+    client,
+    docId,
+    meta.sourceId,
+    meta.pageIndex,
+    cropKey,
+    zoomTier,
+    renderBg,
+    engineEligible,
+    layer.id,
+    dimensions.width,
+    dimensions.height,
+    onPageSizeResolved,
+  ]);
 
   const pageW = tileMeta?.pageWidthPt ?? dimensions.width;
   const pageH = tileMeta?.pageHeightPt ?? dimensions.height;
@@ -218,25 +280,31 @@ const PdfLinkedTileCanvas: React.FC<PdfLinkedTileCanvasProps> = ({
       data-pdf-source-id={meta.sourceId}
       data-pdf-page-index={meta.pageIndex}
       data-pdf-render-bg={renderBg}
+      data-pdf-engine={engineEligible ? 'engine' : 'dom'}
       className="absolute pointer-events-none select-none overflow-hidden"
       style={{
         left: `${fit.left}px`,
         top: `${fit.top}px`,
         width: `${fit.width}px`,
         height: `${fit.height}px`,
-        opacity,
-        mixBlendMode,
-        backgroundColor: renderBg === 'opaque' ? '#ffffff' : 'transparent',
+        // Engine-eligible layers: opacity/blend/background are applied by the
+        // engine compositor on the layer itself — the DOM container must stay
+        // transparent (TASK-214 task 2: no opaque white box over the canvas).
+        opacity: engineEligible ? undefined : opacity,
+        mixBlendMode: engineEligible ? undefined : mixBlendMode,
+        backgroundColor: !engineEligible && renderBg === 'opaque' ? '#ffffff' : 'transparent',
         transform: cssTransform,
         transformOrigin: '0 0',
         zIndex,
       }}
     >
-      <canvas
-        ref={canvasRef}
-        className="w-full h-full block pointer-events-none"
-        data-testid={`pdf-linked-canvas-${layer.id}`}
-      />
+      {!engineEligible && (
+        <canvas
+          ref={canvasRef}
+          className="w-full h-full block pointer-events-none"
+          data-testid={`pdf-linked-canvas-${layer.id}`}
+        />
+      )}
       {renderError && (
         // TASK-214 follow-up: small, non-intrusive error state — the layer (and
         // therefore this badge) stays pointer-events-none so strokes are never

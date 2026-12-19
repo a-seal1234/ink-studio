@@ -101,6 +101,7 @@ import {
 } from '../utils/animationEngine';
 import { getRememberedSaveDir, rememberSaveDir } from '../utils/fileSaveDialog';
 import {
+  addNativeLayer,
   closeNativeDocument,
   flushNativeGpuPool,
   fromNativeLayerNodeMeta,
@@ -675,6 +676,15 @@ export function useDocumentLifecycle({
           setLayers(finalLayers);
           layersRef.current = finalLayers;
         }
+        // TASK-214 follow-up (engine PDF layer): the new-canvas path only
+        // creates the engine's two default raster layers — sync the PdfLinked
+        // seed into the engine so the compositor can upload its render tiles
+        // underneath the ink. addNativeLayer awaits any in-flight document
+        // creation (resetToNewCanvas fires createNativeDocument async).
+        void addNativeLayer(newDocId, pdfLayer, insertAt, false).catch(() => {
+          // Transient bridge failure — JS layer state remains valid; the
+          // overlay retries the upload on the next zoom-tier change.
+        });
       }
 
       const newDoc: DocumentTab = {

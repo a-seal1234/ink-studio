@@ -148,6 +148,48 @@ describe('PdfLinkedOverlay & layer ordering', () => {
     expect(mapBlendModeToCss(undefined)).toBe('normal');
   });
 
+  it('marks full-page layers engine-eligible: no DOM canvas, transparent container (TASK-214 task 2)', () => {
+    // The solid-white-box bug: an opaque DOM <canvas> floated above the
+    // WebGPU canvas and occluded ink. Engine-eligible layers (full page, no
+    // transform) must render through the engine compositor instead — the DOM
+    // container stays transparent and carries no canvas.
+    const html = renderToStaticMarkup(
+      <PdfLinkedOverlay
+        docId="doc-1"
+        layers={[makePdfLayer('pdf-bg')]}
+        dimensions={{ width: 893, height: 1263 }}
+        pan={{ x: 0, y: 0 }}
+        zoom={1}
+        rotation={0}
+        flipX={false}
+        flipY={false}
+      />
+    );
+    expect(html).toContain('data-pdf-engine="engine"');
+    expect(html).not.toContain('pdf-linked-canvas-pdf-bg');
+    expect(html).toContain('background-color:transparent');
+    expect(html).not.toContain('background-color:#ffffff');
+  });
+
+  it('keeps cropped/transformed snippet layers on the legacy DOM canvas path', () => {
+    const html = renderToStaticMarkup(
+      <PdfLinkedOverlay
+        docId="doc-1"
+        layers={[makePdfLayer('pdf-crop', { cropRect: [10, 10, 100, 100] })]}
+        dimensions={{ width: 893, height: 1263 }}
+        pan={{ x: 0, y: 0 }}
+        zoom={1}
+        rotation={0}
+        flipX={false}
+        flipY={false}
+      />
+    );
+    expect(html).toContain('data-pdf-engine="dom"');
+    expect(html).toContain('pdf-linked-canvas-pdf-crop');
+    // Legacy path keeps the opaque renderBg container.
+    expect(html).toContain('background-color:#ffffff');
+  });
+
   it('respects opacity, blendMode, renderBg, and transform on PdfLinked markup', () => {
     const html = renderToStaticMarkup(
       <PdfLinkedOverlay

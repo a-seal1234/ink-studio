@@ -2740,6 +2740,18 @@ export async function addNativeLayer(
   recordHistory: boolean = true
 ): Promise<NativeDocumentMetaSnapshot | null> {
   if (!(await ensureNativeBridgeActive())) return null;
+  // TASK-214 follow-up: await any in-flight document creation for this docId
+  // so callers can add layers immediately after resetToNewCanvas /
+  // createNativeDocument without racing the engine document into existence
+  // (mirrors getNativeDocumentState's pending-create handling).
+  const pendingCreate = inFlightCreatePromises.get(docId);
+  if (pendingCreate) {
+    try {
+      await pendingCreate;
+    } catch {
+      // Fall through — invokeNative will surface the real error.
+    }
+  }
   return invokeNative<NativeDocumentMetaSnapshot>('native_engine_add_layer', {
     docId,
     layer: toNativeLayerNodeMeta(layer),
