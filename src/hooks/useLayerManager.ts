@@ -29,6 +29,7 @@ import { useLayerDocumentOps } from './layerManager/useLayerDocumentOps';
 import { useLayerResize } from './layerManager/useLayerResize';
 import { useLayerClipboard } from './layerManager/useLayerClipboard';
 import { useLayerSpecialLayers } from './layerManager/useLayerSpecialLayers';
+import { useNotebookPageSwitch } from './layerManager/useNotebookPageSwitch';
 
 export {
   isBackgroundLayerId,
@@ -290,6 +291,9 @@ export function useLayerManager({
     crud.addLayer,
     canvasRegistry.updateLayerThumbnail
   );
+  // TASK-214 — notebook page switching: engine-side persist/restore driven
+  // by DocumentTab.notebook.activePageIndex (effect-only, no return value).
+  useNotebookPageSwitch(ctx);
 
   useEffect(() => {
     const key = activeSessionId || '__default__';

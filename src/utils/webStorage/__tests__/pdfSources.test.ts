@@ -19,6 +19,7 @@ import {
   OPFS_PDF_FILE,
   OPFS_PDF_SOURCES_DIR,
   WebStorageLockConflictError,
+  pageInkRelPath,
   parsePdfSourceId,
   pdfSourceFileName,
   pdfSourceRelPath,
@@ -312,6 +313,46 @@ describe('webStorage — TASK-214 readPdfSourceBytes (whole-file source read)', 
     const bytes = await tabB.readPdfSourceBytes('doc-deg-full', 'src-a');
     expect(bytes).not.toBeNull();
     expect(Array.from(bytes!)).toEqual(Array.from(pdf));
+  });
+});
+
+describe('webStorage — TASK-214 per-page ink snapshots (notebook page switching)', () => {
+  it('builds pages/<pageId>.ink and sanitizes the pageId', () => {
+    expect(pageInkRelPath('page-abc')).toBe('pages/page-abc.ink');
+    // Same key-sanitization rules as docIds: invalid chars → '_', runs of
+    // dots collapsed (path-traversal safe).
+    expect(pageInkRelPath('bad id/../x')).toBe('pages/bad_id___x.ink');
+  });
+
+  it('round-trips page ink bytes; never-visited pages read as null', async () => {
+    const root = new FakeOpfsDir('opfs-root');
+    const store = makeStore(new FakeLockManager(), root);
+    const storage = createWebDocumentStorage({ client: store });
+
+    const inkA = patternBytes(2048, 251);
+    const inkB = patternBytes(512, 253);
+    await storage.writePageInk('doc-pages', 'page-a', inkA);
+    await storage.writePageInk('doc-pages', 'page-b', inkB);
+
+    expect(await storage.readPageInk('doc-pages', 'page-a')).toEqual(inkA);
+    expect(await storage.readPageInk('doc-pages', 'page-b')).toEqual(inkB);
+    // Never-visited page → null (fresh-blank-page signal for the switcher).
+    expect(await storage.readPageInk('doc-pages', 'page-zzz')).toBeNull();
+
+    const files = await store.listFiles('doc-pages');
+    expect(files).toContain('pages/page-a.ink');
+    expect(files).toContain('pages/page-b.ink');
+  });
+
+  it('overwrites a page snapshot on re-visit (no stale tail)', async () => {
+    const root = new FakeOpfsDir('opfs-root');
+    const storage = createWebDocumentStorage({
+      client: makeStore(new FakeLockManager(), root),
+    });
+    await storage.writePageInk('doc-rewrite', 'page-a', patternBytes(4096, 251));
+    const smaller = patternBytes(100, 253);
+    await storage.writePageInk('doc-rewrite', 'page-a', smaller);
+    expect(await storage.readPageInk('doc-rewrite', 'page-a')).toEqual(smaller);
   });
 });
 

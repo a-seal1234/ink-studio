@@ -434,3 +434,42 @@ export function resolveContainerFormat(input: {
 export function containerFormatExtension(format: 'ink-v2' | 'noteink-v1'): string {
   return format === 'noteink-v1' ? '.noteink' : '.ink';
 }
+
+/**
+ * TASK-214 (task 3) — per-page layer sets for Hybrid PDF export.
+ *
+ * Every page of a PDF-seeded notebook gets its own PdfLinked background
+ * reference (`pageIndex` = page index), so buildNotebookHybridPdfInput
+ * embeds the correct original PDF page per notebook page instead of
+ * exporting non-active pages as blank. Pages beyond the source's page
+ * count (user-added blank/template pages) get an empty layer set.
+ *
+ * The live layer state belongs to the ACTIVE page only (the engine
+ * operates on one page at a time); when the live set already carries a
+ * PdfLinked layer referencing the target page, it is reused so user
+ * opacity/blend tweaks survive the export.
+ */
+export function buildNotebookExportLayersByPage(
+  notebook: NotebookDocumentMeta,
+  activeLayers: ReadonlyArray<LayerItem>
+): LayerItem[][] {
+  const pdfSource = notebook.sources.find((s) => s.kind === 'pdf');
+  const pageCount = pdfSource?.pageCount ?? null;
+  return notebook.pages.map((_, i) => {
+    if (!pdfSource || pageCount == null || i >= pageCount) return [];
+    const live = activeLayers.find(
+      (l) =>
+        l.type === 'pdf-linked' &&
+        l.pdfLinked?.sourceId === pdfSource.id &&
+        l.pdfLinked?.pageIndex === i
+    );
+    if (live) return [live];
+    return [
+      createPdfLinkedLayer({
+        sourceId: pdfSource.id,
+        pageIndex: i,
+        renderBg: 'opaque',
+      }),
+    ];
+  });
+}

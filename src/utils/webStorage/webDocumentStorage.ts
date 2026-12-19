@@ -32,6 +32,7 @@ import {
   WEB_STORAGE_SCHEMA_VERSION,
   parseManifestSeq,
   parsePdfSourceId,
+  pageInkRelPath,
   pdfSourceRelPath,
   sanitizeRelPath,
   sanitizeStorageKey,
@@ -572,6 +573,35 @@ export class WebDocumentStorage {
       if (size !== null && size > 0) out[sourceId] = size;
     }
     return out;
+  }
+
+  // ---- TASK-214 per-page ink snapshots (notebook page switching) ----
+
+  /**
+   * Write one notebook page's serialized `.ink` snapshot (engine
+   * serialize_ink bytes: dimensions + layers + PdfLinked meta). Page
+   * switching persists the outgoing page here and restores the incoming
+   * page from it — see utils/notebookPageSwitch.ts. Requires the document
+   * write lock like every other write path.
+   */
+  async writePageInk(docId: string, pageId: string, bytes: Uint8Array): Promise<void> {
+    await this.deps.client.writeFile(
+      sanitizeStorageKey(docId),
+      pageInkRelPath(pageId),
+      bytes
+    );
+  }
+
+  /**
+   * Read a page's ink snapshot. Returns `null` when the page was never
+   * visited (no snapshot stored) — callers treat that as "fresh blank
+   * page at the page meta's dimensions".
+   */
+  async readPageInk(docId: string, pageId: string): Promise<Uint8Array | null> {
+    return this.deps.client.readFile(
+      sanitizeStorageKey(docId),
+      pageInkRelPath(pageId)
+    );
   }
 
   // ---- recovery WAL (existing INKW framing; explicit flush per append) ----

@@ -7,6 +7,7 @@
 import { describe, expect, it, beforeEach } from 'vitest';
 import {
   appendNotebookPage,
+  buildNotebookExportLayersByPage,
   buildNotebookMetaFromOptions,
   containerFormatExtension,
   createNoteinkPageMeta,
@@ -350,5 +351,52 @@ describe('one-way .ink → .noteink upgrade rule (DESIGN.md §1.2)', () => {
     ).toBe('noteink-v1');
     expect(containerFormatExtension('ink-v2')).toBe('.ink');
     expect(containerFormatExtension('noteink-v1')).toBe('.noteink');
+  });
+});
+
+describe('buildNotebookExportLayersByPage (TASK-214 task 3)', () => {
+  const exportNotebook = {
+    format: 'noteink-v1' as const,
+    schema_version: 1 as const,
+    name: 'Export Test',
+    pages: [
+      createNoteinkPageMeta({ width: 893, height: 1263 }, {}),
+      createNoteinkPageMeta({ width: 1263, height: 893 }, {}),
+      createNoteinkPageMeta({ width: 800, height: 600 }, {}),
+    ],
+    sources: [
+      { id: 'src-1', kind: 'pdf' as const, path: 'sources/pdf/src-1.pdf', pageCount: 2 },
+    ],
+    activePageIndex: 0,
+  };
+
+  it('gives every PDF-seeded page its own PdfLinked background reference', () => {
+    const byPage = buildNotebookExportLayersByPage(exportNotebook, []);
+    expect(byPage).toHaveLength(3);
+    expect(byPage[0][0].type).toBe('pdf-linked');
+    expect(byPage[0][0].pdfLinked?.pageIndex).toBe(0);
+    expect(byPage[0][0].pdfLinked?.sourceId).toBe('src-1');
+    expect(byPage[1][0].pdfLinked?.pageIndex).toBe(1);
+    // Page 2 is beyond the source's page count → user-added blank page.
+    expect(byPage[2]).toEqual([]);
+  });
+
+  it('reuses the live layer when it already references the target page', () => {
+    const live = createPdfLinkedLayer({
+      sourceId: 'src-1',
+      pageIndex: 1,
+      renderBg: 'opaque',
+      opacity: 0.8,
+    });
+    const byPage = buildNotebookExportLayersByPage(exportNotebook, [live]);
+    // Identity reuse keeps user opacity/blend tweaks in the export.
+    expect(byPage[1][0]).toBe(live);
+    expect(byPage[0][0]).not.toBe(live);
+    expect(byPage[0][0].pdfLinked?.pageIndex).toBe(0);
+  });
+
+  it('returns empty layer sets when there is no PDF source', () => {
+    const noPdf = { ...exportNotebook, sources: [] };
+    expect(buildNotebookExportLayersByPage(noPdf, [])).toEqual([[], [], []]);
   });
 });

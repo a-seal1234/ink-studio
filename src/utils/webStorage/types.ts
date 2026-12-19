@@ -66,6 +66,11 @@ export const OPFS_PDF_FILE = 'source.pdf';
 /** TASK-214 — multi-source PDF storage root: `sources/pdf/<sourceId>.pdf`. */
 export const OPFS_SOURCES_DIR = 'sources';
 export const OPFS_PDF_SOURCES_DIR = 'sources/pdf';
+/**
+ * TASK-214 — per-page ink snapshots for notebook page switching:
+ * `pages/<pageId>.ink` (engine serialize_ink bytes of one page's state).
+ */
+export const OPFS_PAGES_DIR = 'pages';
 export const OPFS_WAL_FILE = 'wal.bin';
 export const OPFS_THUMBNAIL_FILE = 'thumbnail.png';
 
@@ -257,6 +262,14 @@ export function pdfSourceFileName(sourceId: string): string {
  */
 export function pdfSourceRelPath(sourceId: string): string {
   return `${OPFS_PDF_SOURCES_DIR}/${pdfSourceFileName(sourceId)}`;
+}
+
+/**
+ * TASK-214 — relative path of one notebook page's ink snapshot inside a
+ * document directory: `pages/<sanitized pageId>.ink`.
+ */
+export function pageInkRelPath(pageId: string): string {
+  return `${OPFS_PAGES_DIR}/${sanitizeStorageKey(pageId)}.ink`;
 }
 
 /**

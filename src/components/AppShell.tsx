@@ -21,6 +21,7 @@ import {
 } from '../types/editor';
 import {
   appendNotebookPage,
+  buildNotebookExportLayersByPage,
   createNotebookFromInkDocument,
   createPdfLinkedLayer,
   sanitizePdfLinkedMeta,
@@ -1080,12 +1081,11 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
         const sourceProvider = createOpfsPdfSourceProvider((sourceId) =>
           webDocumentStorage.readPdfSourceBytes(doc.id, sourceId)
         );
-        // The engine operates on one page at a time: the live layer state
-        // belongs to the active page; other pages export as blank + overlay.
-        const activeIdx = notebook.activePageIndex ?? 0;
-        const layersByPage = notebook.pages.map((_, i) =>
-          i === activeIdx ? layers : []
-        );
+        // TASK-214 (task 3): every page gets its own PdfLinked background
+        // reference (pageIndex = page index) so the export embeds the correct
+        // original PDF page per notebook page. The live layer state belongs
+        // to the active page and is reused for it when possible.
+        const layersByPage = buildNotebookExportLayersByPage(notebook, layers);
         const result = await exportNotebookHybridPdf(notebook, layersByPage, {
           sourceProvider,
         });
