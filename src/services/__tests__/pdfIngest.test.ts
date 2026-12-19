@@ -3,12 +3,15 @@
  * reassembly, streaming sha256 (cross-checked against crypto.subtle and the
  * FIPS 180-4 vector), the NoteinkSourceMeta-shaped sources[] contract,
  * best-effort page-count scanning (including chunk-boundary straddle and
- * carry-region double-count cases), progress reporting and input validation.
+ * carry-region double-count cases), the compressed object-stream page-count
+ * fallback, progress reporting and input validation.
  */
 
 import { describe, expect, it } from 'vitest';
+import { PDFDocument } from 'pdf-lib';
 import {
   PDF_INGEST_DEFAULT_CHUNK_SIZE,
+  PDF_PAGE_COUNT_FALLBACK_MAX_BYTES,
   estimatePdfPageCount,
   ingestPdfFile,
   type PdfIngestFileLike,
@@ -308,6 +311,76 @@ describe('pdfIngest — best-effort page count', () => {
       chunkSize: 64,
     });
     expect(result.pageCount).toBe(2);
+  });
+});
+
+describe('pdfIngest — compressed object-stream page-count fallback', () => {
+  /**
+   * TASK-214 smoke-test finding #2: pdf-lib's default save packs the page
+   * tree into `/Type /ObjStm` object streams, so the structural scan sees
+   * zero pages ("0p" badge). The ingest must recover the real count.
+   */
+  it('recovers the real page count for pdf-lib default-saved PDFs (useObjectStreams: true)', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([595, 842]);
+    doc.addPage([595, 842]);
+    const bytes = await doc.save(); // default: object streams on
+
+    // The structural scan alone is blind to this layout — that is the bug.
+    expect(estimatePdfPageCount(bytes)).toBe(0);
+
+    const storage = new FakeIngestStorage();
+    const result = await ingestPdfFile({
+      docId: 'doc-objstm',
+      file: new FakePdfFile(bytes, 'compressed.pdf'),
+      storage,
+    });
+    expect(result.pageCount).toBe(2);
+  });
+
+  it('keeps the structural scan result when pages are visible uncompressed', async () => {
+    const data = syntheticPdf({ pages: 2, count: 2 });
+    const storage = new FakeIngestStorage();
+    const result = await ingestPdfFile({
+      docId: 'doc-uncompressed',
+      file: new FakePdfFile(data),
+      storage,
+    });
+    expect(result.pageCount).toBe(2);
+  });
+
+  it('leaves pageCount 0 when PDF-looking bytes fail to parse', async () => {
+    const data = new TextEncoder().encode('%PDF-1.7\n' + 'not a real pdf'.repeat(64));
+    const storage = new FakeIngestStorage();
+    const result = await ingestPdfFile({
+      docId: 'doc-garbage',
+      file: new FakePdfFile(data),
+      storage,
+    });
+    expect(result.pageCount).toBe(0);
+  });
+
+  it('skips the fallback above the 50 MiB cap (streaming memory bound)', async () => {
+    // A file that claims to exceed the cap keeps the scan's best-effort
+    // value even when the bytes it does contain would parse.
+    class OversizedFakeFile extends FakePdfFile {
+      override get size(): number {
+        return PDF_PAGE_COUNT_FALLBACK_MAX_BYTES + 1;
+      }
+    }
+    const doc = await PDFDocument.create();
+    doc.addPage([595, 842]);
+    const bytes = await doc.save();
+
+    const storage = new FakeIngestStorage();
+    const result = await ingestPdfFile({
+      docId: 'doc-oversized',
+      file: new OversizedFakeFile(bytes, 'huge.pdf'),
+      storage,
+      chunkSize: PDF_INGEST_DEFAULT_CHUNK_SIZE,
+    });
+    // ObjStm layout + cap → no fallback → structural scan stands at 0.
+    expect(result.pageCount).toBe(0);
   });
 });
 

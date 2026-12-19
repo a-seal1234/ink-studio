@@ -5,10 +5,12 @@
  * `PdfLinked` layer's `cropRect`, `transform`, and viewport zoom/pan.
  *
  * `pointer-events` gating:
- *   - Drawing / pen / brush / eraser / other tools → `pointer-events: none`
- *     (zero interference with stylus input).
- *   - Text Select mode (`textSelectEnabled === true`) → `pointer-events: auto`
- *     so users can drag-select and copy text directly from the PDF.
+ *   - PDF Text Select mode ON (`textSelectEnabled === true`) →
+ *     `pointer-events: auto`, so users can drag-select and copy text
+ *     directly from the PDF — including while a drawing tool is active
+ *     (the explicit toggle takes precedence; TASK-214 S4 UX fix).
+ *   - PDF Text Select mode OFF → `pointer-events: none` (zero interference
+ *     with stylus input) unless the dedicated `text-select` tool is active.
  *
  * Preserves Invariant 1: returns `null` and never initializes the PDF worker
  * when the document has no visible `PdfLinked` layers.
@@ -43,29 +45,21 @@ export interface PdfTextLayerOverlayProps {
 
 /**
  * Determine whether the transparent PDF text layer should accept pointer events.
- * Always returns `false` for drawing tools (`brush`, `decoration`, `eraser`, etc.)
- * and `true` only when PDF text-select mode is active.
+ *
+ * The explicit text-selection toggle takes precedence over the active drawing
+ * tool: with `textSelectMode` ON the layer becomes selectable immediately,
+ * even while a drawing tool (brush, pen, …) is active (TASK-214 smoke-test
+ * S4 UX fix — toggling the control ON must do something visible at once).
+ * With `textSelectMode` OFF the layer stays inert (`pointer-events: none`)
+ * regardless of the tool. The dedicated `text-select` tool is always
+ * selectable.
  */
 export function isPdfTextLayerPointerEnabled(
   textSelectMode: boolean,
   tool?: string
 ): boolean {
   if (tool === 'text-select') return true;
-  if (!textSelectMode) return false;
-  if (
-    tool === 'brush' ||
-    tool === 'decoration' ||
-    tool === 'eraser' ||
-    tool === 'retouch' ||
-    tool === 'liquify' ||
-    tool === 'fill' ||
-    tool === 'gradient' ||
-    tool === 'shape' ||
-    tool === 'pen'
-  ) {
-    return false;
-  }
-  return true;
+  return textSelectMode;
 }
 
 interface PdfTextLayerForItemProps {

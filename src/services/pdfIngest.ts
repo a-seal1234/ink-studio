@@ -26,12 +26,17 @@
  * - **pageCount is best-effort by design.** pdf.js is not a dependency yet
  *   (Slice 3 owns rendering), so the default counter is a structural scan
  *   (`/Type /Page` tokens + the page-tree `/Count`, chunk-boundary safe).
- *   Pass `options.pageCount` to supply the authoritative count (e.g. from
+ *   When the scan finds nothing — e.g. pages hidden in compressed object
+ *   streams (pdf-lib's default save, PDF 1.5+ `/Type /ObjStm`) — a
+ *   whole-file pdf-lib parse recovers the authoritative count, capped at
+ *   50 MiB so huge files keep the streaming memory bound. Pass
+ *   `options.pageCount` to supply the authoritative count (e.g. from
  *   pdf.js once Slice 3 wires it) — the scan is a fallback, not a contract.
  * - **No content validation.** This module transports bytes; whether the
  *   file is a parseable PDF is the renderer's concern (Slice 3).
  */
 
+import { PDFDocument } from 'pdf-lib';
 import { pdfSourceRelPath } from '../utils/webStorage/types';
 import { webDocumentStorage } from '../utils/webStorage/webDocumentStorage';
 
@@ -338,6 +343,46 @@ export function estimatePdfPageCount(bytes: Uint8Array): number {
   return scanner.estimate();
 }
 
+/**
+ * Size cap (50 MiB) for the whole-file pdf-lib page-count fallback. Above
+ * the cap the structural scan's best-effort value stands, so streaming a
+ * huge PDF never materializes it whole in RAM.
+ */
+export const PDF_PAGE_COUNT_FALLBACK_MAX_BYTES = 50 * 1024 * 1024;
+
+/** True when the first streamed chunk starts with the `%PDF-` magic. */
+function looksLikePdfHeader(firstChunk: Uint8Array | null): boolean {
+  if (firstChunk === null || firstChunk.byteLength < 5) return false;
+  return (
+    firstChunk[0] === 0x25 && // %
+    firstChunk[1] === 0x50 && // P
+    firstChunk[2] === 0x44 && // D
+    firstChunk[3] === 0x46 && // F
+    firstChunk[4] === 0x2d // -
+  );
+}
+
+/**
+ * Authoritative page count via pdf-lib for files the structural scan cannot
+ * read — e.g. pdf-lib's default save (`useObjectStreams: true`) or any
+ * PDF 1.5+ file whose page objects live in compressed object streams.
+ * Returns null when the bytes cannot be parsed; the caller then keeps the
+ * scan's best-effort value.
+ */
+async function pdfLibPageCount(file: PdfIngestFileLike): Promise<number | null> {
+  try {
+    const whole = new Uint8Array(await file.slice(0, file.size).arrayBuffer());
+    const doc = await PDFDocument.load(whole, {
+      updateMetadata: false,
+      ignoreEncryption: true,
+    });
+    const count = doc.getPageCount();
+    return Number.isInteger(count) && count > 0 ? count : null;
+  } catch {
+    return null;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Chunked ingest
 // ---------------------------------------------------------------------------
@@ -350,8 +395,10 @@ export function estimatePdfPageCount(bytes: Uint8Array): number {
  * The target is truncated first (re-ingest of the same sourceId starts
  * fresh), then each chunk is appended + flushed. sha256 and the page-count
  * estimate are computed from the streamed chunks — the file is never held
- * whole in memory. Lock conflicts surface as-is (WebStorageLockConflictError
- * from the default storage) so callers can show the read-only notice.
+ * whole in memory, except for the capped (≤ 50 MiB) pdf-lib page-count
+ * fallback when the structural scan finds no pages. Lock conflicts surface
+ * as-is (WebStorageLockConflictError from the default storage) so callers
+ * can show the read-only notice.
  */
 export async function ingestPdfFile(
   options: IngestPdfFileOptions
@@ -395,9 +442,11 @@ export async function ingestPdfFile(
   await storage.truncatePdfSource(docId, sourceId);
 
   let writtenBytes = 0;
+  let firstChunk: Uint8Array | null = null;
   while (writtenBytes < totalBytes) {
     const end = Math.min(writtenBytes + chunkSize, totalBytes);
     const chunk = new Uint8Array(await file.slice(writtenBytes, end).arrayBuffer());
+    if (firstChunk === null) firstChunk = chunk;
     hasher.update(chunk);
     scanner.update(chunk);
     await storage.appendPdfSource(docId, sourceId, chunk);
@@ -406,10 +455,25 @@ export async function ingestPdfFile(
   }
 
   const title = resolveTitle(options.title, file.name, sourceId);
-  const pageCount =
+  let pageCount =
     options.pageCount !== undefined
       ? options.pageCount
       : scanner.estimate();
+
+  // TASK-214 smoke-test finding #2: the structural scan is blind to PDFs
+  // whose page objects live in compressed object streams (pdf-lib's default
+  // save, PDF 1.5+ `/Type /ObjStm`) and reports 0 pages. Recover the
+  // authoritative count with pdf-lib, capped at 50 MiB so huge files keep
+  // the streaming memory bound.
+  if (
+    options.pageCount === undefined &&
+    pageCount === 0 &&
+    looksLikePdfHeader(firstChunk) &&
+    file.size <= PDF_PAGE_COUNT_FALLBACK_MAX_BYTES
+  ) {
+    const authoritative = await pdfLibPageCount(file);
+    if (authoritative !== null) pageCount = authoritative;
+  }
 
   return {
     id: sourceId,

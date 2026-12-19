@@ -111,6 +111,7 @@ describe('Home screen direct file opening', () => {
     getEffectiveOpacity: () => 1,
     isLayerEffectivelyVisible: () => true,
     setActiveLayerId: vi.fn(),
+    setLayers: vi.fn(),
     resetToNewCanvas: vi.fn(() => ({ layers: [baseLayer], activeLayerId: 'layer-1' })),
     setDefaultToneFrequency: vi.fn(),
     clearDocument: vi.fn(),

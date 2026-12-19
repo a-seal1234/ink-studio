@@ -273,6 +273,7 @@ describe('Web startup session restore (existing native flow) + ink-wasm preload'
       getEffectiveOpacity: layerMgr.getEffectiveOpacity,
       isLayerEffectivelyVisible: layerMgr.isLayerEffectivelyVisible,
       setActiveLayerId: layerMgr.setActiveLayerId,
+      setLayers: layerMgr.setLayers,
       resetToNewCanvas: layerMgr.resetToNewCanvas,
       setDefaultToneFrequency: layerMgr.setDefaultToneFrequency,
       clearDocument: layerMgr.clearDocument,

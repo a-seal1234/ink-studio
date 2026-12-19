@@ -246,6 +246,7 @@ describe('Animation timeline .ink save, load & orphaned cel recovery', () => {
       getEffectiveOpacity: layerMgr.getEffectiveOpacity,
       isLayerEffectivelyVisible: layerMgr.isLayerEffectivelyVisible,
       setActiveLayerId: layerMgr.setActiveLayerId,
+      setLayers: layerMgr.setLayers,
       resetToNewCanvas: layerMgr.resetToNewCanvas,
       setDefaultToneFrequency: layerMgr.setDefaultToneFrequency,
       clearDocument: layerMgr.clearDocument,

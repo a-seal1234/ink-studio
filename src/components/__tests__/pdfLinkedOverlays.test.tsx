@@ -176,7 +176,7 @@ describe('PdfLinkedOverlay & layer ordering', () => {
 });
 
 describe('Transparent Text Layer pointer-events gating', () => {
-  it('disables pointer-events for drawing tools and enables only in text-select mode', () => {
+  it('enables pointer-events in text-select mode; explicit toggle wins over drawing tools', () => {
     const drawingTools = [
       'brush',
       'decoration',
@@ -189,11 +189,14 @@ describe('Transparent Text Layer pointer-events gating', () => {
       'pen',
     ];
     for (const tool of drawingTools) {
+      // Mode OFF: the layer stays inert regardless of the tool.
       expect(isPdfTextLayerPointerEnabled(false, tool)).toBe(false);
-      // Even if flag was accidentally left true, active drawing tools still block interference.
-      expect(isPdfTextLayerPointerEnabled(true, tool)).toBe(false);
+      // Mode ON: the explicit toggle takes precedence over the active
+      // drawing tool (TASK-214 S4 UX fix) — selection works immediately.
+      expect(isPdfTextLayerPointerEnabled(true, tool)).toBe(true);
     }
     expect(isPdfTextLayerPointerEnabled(true)).toBe(true);
+    expect(isPdfTextLayerPointerEnabled(false)).toBe(false);
     expect(isPdfTextLayerPointerEnabled(true, 'object')).toBe(true);
     expect(isPdfTextLayerPointerEnabled(false, 'text-select')).toBe(true);
   });

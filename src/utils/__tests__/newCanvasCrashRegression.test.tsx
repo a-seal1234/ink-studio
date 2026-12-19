@@ -739,6 +739,7 @@ describe('Create New Canvas crash & Rules-of-Hooks regressions', () => {
       getEffectiveOpacity: () => 1,
       isLayerEffectivelyVisible: () => true,
       setActiveLayerId: vi.fn(),
+      setLayers: vi.fn(),
       resetToNewCanvas: vi.fn(() => ({ layers: [baseLayer], activeLayerId: 'layer-1' })),
       setDefaultToneFrequency: vi.fn(),
       clearDocument: vi.fn(),

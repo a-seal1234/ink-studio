@@ -1145,6 +1145,7 @@ export function App() {
     getEffectiveOpacity: layerMgr.getEffectiveOpacity,
     isLayerEffectivelyVisible: layerMgr.isLayerEffectivelyVisible,
     setActiveLayerId: layerMgr.setActiveLayerId,
+    setLayers: layerMgr.setLayers,
     resetToNewCanvas: layerMgr.resetToNewCanvas,
     setDefaultToneFrequency: layerMgr.setDefaultToneFrequency,
     clearDocument: layerMgr.clearDocument,

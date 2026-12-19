@@ -393,6 +393,14 @@ export interface UseDocumentLifecycleParams {
   getEffectiveOpacity: (layer: LayerItem) => number;
   isLayerEffectivelyVisible: (layer: LayerItem) => boolean;
   setActiveLayerId: (id: string) => void;
+  /**
+   * Layer-manager UI state setter. Document creation must keep the UI layer
+   * state identical to the layers committed with the document (TASK-214
+   * smoke-test fix): the overlay/text-select chrome and hybrid export read
+   * the LIVE UI layers, so a seeded PdfLinked layer that only lands in the
+   * store document would be invisible until a session reload.
+   */
+  setLayers: (layers: LayerItem[]) => void;
   resetToNewCanvas: (
     dims: CanvasDimensions,
     bgColor: string,
@@ -449,6 +457,7 @@ export function useDocumentLifecycle({
   getEffectiveOpacity: _getEffectiveOpacity,
   isLayerEffectivelyVisible: _isLayerEffectivelyVisible,
   setActiveLayerId,
+  setLayers,
   resetToNewCanvas,
   setDefaultToneFrequency,
   clearDocument,
@@ -630,6 +639,18 @@ export function useDocumentLifecycle({
             ...finalLayers.slice(insertAt),
           ];
         }
+        // TASK-214 smoke-test fix: keep the layer-manager UI state identical
+        // to the layers committed with the document. resetToNewCanvas seeded
+        // the UI with the two raster layers only; the notebook block inserts
+        // the PdfLinked seed above them. The overlay/text-select chrome and
+        // hybrid export read the LIVE UI layers, so without this sync the
+        // seed would never render (and exports would drop the PDF page) —
+        // and the tab-switch snapshot would overwrite the store document
+        // with the stale 2-layer UI state.
+        if (finalLayers !== initialLayers) {
+          setLayers(finalLayers);
+          layersRef.current = finalLayers;
+        }
       }
 
       const newDoc: DocumentTab = {
@@ -684,7 +705,7 @@ export function useDocumentLifecycle({
       resetHistory(newDocId);
       showToast(t('Created {name}', { name }));
     },
-    [resetHistory, resetToNewCanvas, resetZoomAndCenter, showToast]
+    [resetHistory, resetToNewCanvas, resetZoomAndCenter, setLayers, showToast]
   );
 
   const handlePreviewCanvasTexture = useCallback((next: CanvasTextureSettings | null) => {

@@ -297,6 +297,7 @@ describe('Web .ink save paths never hit the native Rust save stubs', () => {
       getEffectiveOpacity: layerMgr.getEffectiveOpacity,
       isLayerEffectivelyVisible: layerMgr.isLayerEffectivelyVisible,
       setActiveLayerId: layerMgr.setActiveLayerId,
+      setLayers: layerMgr.setLayers,
       resetToNewCanvas: layerMgr.resetToNewCanvas,
       setDefaultToneFrequency: layerMgr.setDefaultToneFrequency,
       clearDocument: layerMgr.clearDocument,
