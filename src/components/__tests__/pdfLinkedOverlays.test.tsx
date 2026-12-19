@@ -8,6 +8,7 @@ import {
 } from '../../services/pdf';
 import {
   PdfLinkedOverlay,
+  formatPdfTileErrorMessage,
   mapBlendModeToCss,
   partitionPdfLinkedLayersByInkOrder,
 } from '../PdfLinkedOverlay';
@@ -262,5 +263,24 @@ describe('Transparent Text Layer pointer-events gating', () => {
     expect(selectHtml).toContain('user-select:text');
     expect(selectHtml).toContain('color:transparent');
     expect(selectHtml).toContain('matrix(1, 0, 0, 1, 10, 20)');
+  });
+});
+
+describe('TASK-214 follow-up — PDF tile render error surfacing', () => {
+  // The overlay used to swallow worker/init/render failures into a console.warn
+  // and a blank canvas. formatPdfTileErrorMessage normalizes the failure for
+  // the on-screen badge + structured console.error (the badge itself renders
+  // from React state inside the tile effect; this repo's vitest environment is
+  // node-only, so the pure formatting contract is pinned here).
+  it('uses the Error message for Error failures', () => {
+    expect(formatPdfTileErrorMessage(new Error('Failed to fetch pdfium.wasm (404)'))).toBe(
+      'Failed to fetch pdfium.wasm (404)'
+    );
+  });
+
+  it('stringifies non-Error failures instead of dropping them', () => {
+    expect(formatPdfTileErrorMessage('worker crashed')).toBe('worker crashed');
+    expect(formatPdfTileErrorMessage({ code: 42 })).toBe('[object Object]');
+    expect(formatPdfTileErrorMessage(null)).toBe('null');
   });
 });

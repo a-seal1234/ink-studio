@@ -46,6 +46,45 @@ export function resolveDefaultPdfiumWasmUrl(): string {
 }
 
 /**
+ * TASK-214 follow-up: resolve the pdfium.wasm asset URL against the current
+ * execution context — the pdfWorker's `self.location` when running inside the
+ * worker, the document location otherwise.
+ *
+ * Vite emits asset URLs as base-prefixed absolute paths (e.g.
+ * `/not-just-note-ink/assets/pdfium-<hash>.wasm` under
+ * `--base=/not-just-note-ink/`), so resolving against the worker location
+ * keeps the GitHub Pages subpath intact: no double-prefixing, no loss of the
+ * base path, and a custom `wasmUrl` override resolves the same way. Exported
+ * so unit tests can pin the non-root base path contract without a worker.
+ */
+export function resolvePdfiumWasmUrlForContext(
+  candidateUrl: string | undefined,
+  contextHref?: string
+): string {
+  const url = candidateUrl || resolveDefaultPdfiumWasmUrl();
+  if (!contextHref) return url;
+  try {
+    return new URL(url, contextHref).href;
+  } catch {
+    // Unparseable context (or URL) — hand the raw value back to fetch(), which
+    // applies its own base resolution.
+    return url;
+  }
+}
+
+/** Best-effort `self.location.href` for the current context (worker or document). */
+function currentContextHref(): string | undefined {
+  try {
+    if (typeof self !== 'undefined' && self.location && typeof self.location.href === 'string') {
+      return self.location.href;
+    }
+  } catch {
+    // Some embedders block location access; fall through to raw resolution.
+  }
+  return undefined;
+}
+
+/**
  * Group per-character PDFium text metrics into readable line-oriented spans
  * in top-left PDF point coordinates.
  */
@@ -143,7 +182,9 @@ export class PdfiumRenderBackend implements PdfRenderBackend {
     if (this.initPromise) return this.initPromise;
 
     this.initPromise = (async () => {
-      const url = wasmUrl || resolveDefaultPdfiumWasmUrl();
+      // TASK-214 follow-up: resolve against the worker/document location so the
+      // Vite base path (e.g. /not-just-note-ink/) survives on GitHub Pages.
+      const url = resolvePdfiumWasmUrlForContext(wasmUrl, currentContextHref());
       const response = await fetch(url);
       if (!response.ok) {
         throw new Error(`Failed to fetch pdfium.wasm (${response.status}) from ${url}`);

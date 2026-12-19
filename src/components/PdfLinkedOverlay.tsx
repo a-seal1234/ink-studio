@@ -72,6 +72,16 @@ export function mapBlendModeToCss(blendMode: BlendMode | undefined): React.CSSPr
 }
 
 /**
+ * TASK-214 follow-up: normalize a tile-render failure (worker crash, wasm fetch
+ * 404, pdfium error, …) into the message shown in the layer's error badge and
+ * logged to the console. Exported for unit tests.
+ */
+export function formatPdfTileErrorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  return String(err);
+}
+
+/**
  * Partition `PdfLinked` layers relative to the lowest visible ink/tile layer
  * so PDF backgrounds render behind ink while PDF overlays render above ink.
  */
@@ -132,6 +142,11 @@ const PdfLinkedTileCanvas: React.FC<PdfLinkedTileCanvasProps> = ({
     width: number;
     height: number;
   } | null>(null);
+  // TASK-214 follow-up: worker/init/render failures used to vanish into a
+  // console.warn and a blank canvas. Track them so the layer can show a small,
+  // non-intrusive error badge instead (pointer-events stay off — drawing is
+  // never blocked by the badge).
+  const [renderError, setRenderError] = useState<string | null>(null);
 
   const renderBg = meta.renderBg === 'transparent' ? 'transparent' : 'opaque';
   const cropKey = meta.cropRect ? meta.cropRect.join(',') : 'full';
@@ -150,6 +165,7 @@ const PdfLinkedTileCanvas: React.FC<PdfLinkedTileCanvasProps> = ({
       .renderTile(docId, req)
       .then((tile: PdfRenderedTile) => {
         if (cancelled) return;
+        setRenderError(null);
         const canvas = canvasRef.current;
         if (canvas) {
           if (canvas.width !== tile.width) canvas.width = tile.width;
@@ -173,9 +189,15 @@ const PdfLinkedTileCanvas: React.FC<PdfLinkedTileCanvasProps> = ({
         });
       })
       .catch((err) => {
-        if (!cancelled) {
-          console.warn('[PdfLinkedOverlay] failed to render tile:', err);
-        }
+        if (cancelled) return;
+        // TASK-214 follow-up: surface the failure loudly (structured console
+        // error) AND on-screen, instead of failing silently to a blank canvas.
+        const message = formatPdfTileErrorMessage(err);
+        console.error(
+          `[PdfLinkedOverlay] tile render failed (doc=${docId} source=${meta.sourceId} page=${meta.pageIndex} zoomTier=${zoomTier}):`,
+          err
+        );
+        setRenderError(message);
       });
 
     return () => {
@@ -215,6 +237,18 @@ const PdfLinkedTileCanvas: React.FC<PdfLinkedTileCanvasProps> = ({
         className="w-full h-full block pointer-events-none"
         data-testid={`pdf-linked-canvas-${layer.id}`}
       />
+      {renderError && (
+        // TASK-214 follow-up: small, non-intrusive error state — the layer (and
+        // therefore this badge) stays pointer-events-none so strokes are never
+        // blocked; a later successful tile render clears it.
+        <div
+          data-testid={`pdf-linked-error-${layer.id}`}
+          className="pointer-events-none absolute bottom-1 left-1 right-1 rounded bg-black/60 px-1.5 py-0.5 text-[10px] leading-tight text-white"
+          title={renderError}
+        >
+          PDF render failed — {renderError}
+        </div>
+      )}
     </div>
   );
 };
