@@ -40,6 +40,17 @@ export const NOTEINK_FORMAT = 'noteink-v1' as const;
 export const INK_V2_FORMAT = 'ink-v2' as const;
 export const NOTEINK_SCHEMA_VERSION = 1;
 
+/**
+ * TASK-214 follow-up — scale from PDF points to notebook page pixels.
+ * Matches the pdfWorker's default render scale (zoomTier 1 → 1.5×), so a
+ * freshly seeded page's canvas is exactly the size of its tier-1 render:
+ * the engine PDF upload is 1:1 with no resampling (A4 595.28×841.89 pt →
+ * 893×1263 px, effective 108 dpi).
+ */
+export const PDF_PAGE_SEED_SCALE = 1.5;
+/** Effective DPI of {@link PDF_PAGE_SEED_SCALE} (72 pt/inch × 1.5). */
+export const PDF_PAGE_SEED_DPI = 108;
+
 const VALID_TEMPLATES: ReadonlySet<string> = new Set<NoteinkPageTemplate>([
   'blank',
   'grid',
@@ -136,16 +147,28 @@ export function createNoteinkSourceMeta(options: {
  * (DESIGN.md §2.3: locked, bottom-most, cropRect null, renderBg opaque);
  * the source meta is recorded so the Slice-2 ingest can fill in
  * sha256/pageCount once the chunked write completes.
+ *
+ * TASK-214 follow-up — per-page dimensions: when `extras.pageDimensions`
+ * (per-page MediaBox sizes in points from ingest) is present, ALL pages
+ * (`1..pageCount`) are auto-seed with their own dimensions at
+ * {@link PDF_PAGE_SEED_SCALE} instead of one page at the user-chosen canvas
+ * size. Pages beyond the array (or a null array) fall back to the
+ * user-chosen dimensions, so the page count is always honoured.
  */
 export function buildNotebookMetaFromOptions(
   options: Pick<NewCanvasOptions, 'name' | 'width' | 'height' | 'dpi' | 'pageTemplate' | 'pdfSource'>,
-  extras: { pageCount?: number; sha256?: string; sourceId?: string } = {}
+  extras: {
+    pageCount?: number;
+    sha256?: string;
+    sourceId?: string;
+    pageDimensions?: ReadonlyArray<{ width: number; height: number }> | null;
+  } = {}
 ): { meta: NotebookDocumentMeta; pdfLinkedLayerSeed: PdfLinkedMeta | null } {
   const name =
     typeof options.name === 'string' && options.name.trim()
       ? options.name.trim().replace(/\*+$/, '').trim() || 'Untitled'
       : 'Untitled';
-  const dimensions = {
+  const userDimensions = {
     width: options.width,
     height: options.height,
     dpi: options.dpi,
@@ -177,12 +200,35 @@ export function buildNotebookMetaFromOptions(
     };
   }
 
-  const page = createNoteinkPageMeta(dimensions, { template });
+  // TASK-214 follow-up — auto-seed ALL pages with per-page dimensions.
+  let pages: NoteinkPageMeta[];
+  if (options.pdfSource) {
+    const pageCount = Math.max(1, Math.floor(extras.pageCount ?? 1));
+    pages = [];
+    for (let i = 0; i < pageCount; i++) {
+      const pt = extras.pageDimensions?.[i];
+      const dims =
+        pt &&
+        Number.isFinite(pt.width) &&
+        Number.isFinite(pt.height) &&
+        pt.width > 0 &&
+        pt.height > 0
+          ? {
+              width: pt.width * PDF_PAGE_SEED_SCALE,
+              height: pt.height * PDF_PAGE_SEED_SCALE,
+              dpi: PDF_PAGE_SEED_DPI,
+            }
+          : userDimensions;
+      pages.push(createNoteinkPageMeta(dims, { template }));
+    }
+  } else {
+    pages = [createNoteinkPageMeta(userDimensions, { template })];
+  }
   const meta: NotebookDocumentMeta = {
     format: NOTEINK_FORMAT,
     schema_version: NOTEINK_SCHEMA_VERSION,
     name,
-    pages: [page],
+    pages,
     sources,
     activePageIndex: 0,
   };

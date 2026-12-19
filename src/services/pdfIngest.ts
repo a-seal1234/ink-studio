@@ -88,6 +88,13 @@ export interface PdfIngestSourceMeta {
   /** Hex sha256 of the ingested bytes. */
   sha256: string;
   pageCount: number;
+  /**
+   * TASK-214 follow-up — per-page MediaBox sizes in points (rotation-adjusted
+   * so they match what pdfium renders), best-effort from pdf-lib. Null when
+   * unavailable (explicit pageCount override, oversized file, parse failure);
+   * the notebook seeder then falls back to uniform user-chosen dimensions.
+   */
+  pageDimensions: Array<{ width: number; height: number }> | null;
   title: string;
   embed_mode: 'full';
 }
@@ -369,7 +376,9 @@ function looksLikePdfHeader(firstChunk: Uint8Array | null): boolean {
  * Returns null when the bytes cannot be parsed; the caller then keeps the
  * scan's best-effort value.
  */
-async function pdfLibPageCount(file: PdfIngestFileLike): Promise<number | null> {
+async function pdfLibPageInfo(
+  file: PdfIngestFileLike
+): Promise<{ pageCount: number; pageDimensions: Array<{ width: number; height: number }> | null } | null> {
   try {
     const whole = new Uint8Array(await file.slice(0, file.size).arrayBuffer());
     const doc = await PDFDocument.load(whole, {
@@ -377,7 +386,23 @@ async function pdfLibPageCount(file: PdfIngestFileLike): Promise<number | null> 
       ignoreEncryption: true,
     });
     const count = doc.getPageCount();
-    return Number.isInteger(count) && count > 0 ? count : null;
+    if (!Number.isInteger(count) || count <= 0) return null;
+    // TASK-214 follow-up — per-page MediaBox sizes (points). /Rotate 90/270
+    // swaps width/height so the dims match the rotated bitmap pdfium renders.
+    // All-or-nothing: any degenerate page dims → null (uniform fallback).
+    const pageDimensions: Array<{ width: number; height: number }> = [];
+    for (const page of doc.getPages()) {
+      const size = page.getSize();
+      const rotation = (((page.getRotation().angle % 360) + 360) % 360);
+      const swapped = rotation === 90 || rotation === 270;
+      const width = swapped ? size.height : size.width;
+      const height = swapped ? size.width : size.height;
+      if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+        return { pageCount: count, pageDimensions: null };
+      }
+      pageDimensions.push({ width, height });
+    }
+    return { pageCount: count, pageDimensions };
   } catch {
     return null;
   }
@@ -460,19 +485,25 @@ export async function ingestPdfFile(
       ? options.pageCount
       : scanner.estimate();
 
-  // TASK-214 smoke-test finding #2: the structural scan is blind to PDFs
-  // whose page objects live in compressed object streams (pdf-lib's default
-  // save, PDF 1.5+ `/Type /ObjStm`) and reports 0 pages. Recover the
-  // authoritative count with pdf-lib, capped at 50 MiB so huge files keep
-  // the streaming memory bound.
+  // TASK-214 follow-up — per-page dimensions: one pdf-lib load (capped at
+  // 50 MiB so huge files keep the streaming memory bound) recovers both the
+  // authoritative page count AND each page's MediaBox size. Best-effort:
+  // null dims fall back to uniform user-chosen page dimensions downstream.
+  let pageDimensions: Array<{ width: number; height: number }> | null = null;
   if (
     options.pageCount === undefined &&
-    pageCount === 0 &&
     looksLikePdfHeader(firstChunk) &&
     file.size <= PDF_PAGE_COUNT_FALLBACK_MAX_BYTES
   ) {
-    const authoritative = await pdfLibPageCount(file);
-    if (authoritative !== null) pageCount = authoritative;
+    const info = await pdfLibPageInfo(file);
+    if (info) {
+      // TASK-214 smoke-test finding #2: the structural scan is blind to PDFs
+      // whose page objects live in compressed object streams (pdf-lib's default
+      // save, PDF 1.5+ `/Type /ObjStm`) and reports 0 pages. Recover the
+      // authoritative count with pdf-lib.
+      if (pageCount === 0) pageCount = info.pageCount;
+      pageDimensions = info.pageDimensions;
+    }
   }
 
   return {
@@ -481,6 +512,7 @@ export async function ingestPdfFile(
     path: pdfSourceRelPath(sourceId),
     sha256: hasher.digestHex(),
     pageCount,
+    pageDimensions,
     title,
     embed_mode: 'full',
   };

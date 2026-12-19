@@ -8,7 +8,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { PDFDocument } from 'pdf-lib';
+import { PDFDocument, degrees } from 'pdf-lib';
 import {
   PDF_INGEST_DEFAULT_CHUNK_SIZE,
   PDF_PAGE_COUNT_FALLBACK_MAX_BYTES,
@@ -381,6 +381,69 @@ describe('pdfIngest — compressed object-stream page-count fallback', () => {
     });
     // ObjStm layout + cap → no fallback → structural scan stands at 0.
     expect(result.pageCount).toBe(0);
+  });
+});
+
+describe('pdfIngest — per-page dimensions (TASK-214 follow-up)', () => {
+  it('extracts mixed MediaBox sizes in points from a pdf-lib document', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([595.28, 841.89]); // A4 portrait
+    doc.addPage([841.89, 595.28]); // A4 landscape
+    const bytes = await doc.save();
+
+    const storage = new FakeIngestStorage();
+    const result = await ingestPdfFile({
+      docId: 'doc-dims',
+      file: new FakePdfFile(bytes, 'mixed.pdf'),
+      storage,
+    });
+    expect(result.pageCount).toBe(2);
+    expect(result.pageDimensions).toEqual([
+      { width: 595.28, height: 841.89 },
+      { width: 841.89, height: 595.28 },
+    ]);
+  });
+
+  it('swaps width/height for /Rotate 90 pages so dims match the rendered bitmap', async () => {
+    const doc = await PDFDocument.create();
+    const page = doc.addPage([595.28, 841.89]);
+    page.setRotation(degrees(90));
+    const bytes = await doc.save();
+
+    const storage = new FakeIngestStorage();
+    const result = await ingestPdfFile({
+      docId: 'doc-rot',
+      file: new FakePdfFile(bytes, 'rot.pdf'),
+      storage,
+    });
+    expect(result.pageDimensions).toEqual([{ width: 841.89, height: 595.28 }]);
+  });
+
+  it('returns null dims with an explicit pageCount override (no pdf-lib load)', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([595, 842]);
+    const bytes = await doc.save();
+
+    const storage = new FakeIngestStorage();
+    const result = await ingestPdfFile({
+      docId: 'doc-override-dims',
+      file: new FakePdfFile(bytes, 'p.pdf'),
+      storage,
+      pageCount: 1,
+    });
+    expect(result.pageCount).toBe(1);
+    expect(result.pageDimensions).toBeNull();
+  });
+
+  it('returns null dims when the bytes fail to parse', async () => {
+    const data = new TextEncoder().encode('%PDF-1.7\n' + 'not a real pdf'.repeat(64));
+    const storage = new FakeIngestStorage();
+    const result = await ingestPdfFile({
+      docId: 'doc-garbage-dims',
+      file: new FakePdfFile(data),
+      storage,
+    });
+    expect(result.pageDimensions).toBeNull();
   });
 });
 

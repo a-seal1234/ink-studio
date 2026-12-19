@@ -9,6 +9,7 @@ import {
   LoadedDocument,
   NewCanvasOptions,
   NotebookDocumentMeta,
+  PdfLinkedMeta,
   sanitizeCanvasTextureSettings,
 } from '../types/editor';
 import {
@@ -541,7 +542,9 @@ export function useDocumentLifecycle({
           ? options.backgroundColor
           : '#ffffff';
       const safeCanvasTexture = sanitizeCanvasTextureSettings(options?.canvasTexture);
-      const newDims: CanvasDimensions = {
+      // TASK-214 follow-up: `let` — notebook mode may replace these with
+      // page 1's own per-page dimensions after ingest.
+      let newDims: CanvasDimensions = {
         width: safeWidth,
         height: safeHeight,
         dpi: safeDpi,
@@ -577,21 +580,15 @@ export function useDocumentLifecycle({
       const prevSnapshotActiveLayerId = canSnapshotPrev ? activeLayerIdRef.current : '';
 
       const newDocId = `doc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const { layers: initialLayers, activeLayerId: topId } = resetToNewCanvas(
-        newDims,
-        safeBackgroundColor,
-        safeColorMode,
-        defaultFreq,
-        newDocId,
-        safeCanvasTexture
-      );
 
       // TASK-214 — "Start from PDF" wiring: the ONLY async step in document
       // creation. Blank canvas / blank notebook paths never await anything
       // (Invariant 1: 1-click New Blank Note stays synchronous and fast).
       // The picked File is streamed into `sources/pdf/<sourceId>.pdf` via the
       // chunked ingest; on failure NO document is created (no half-broken
-      // state) and the toast carries the reason.
+      // state) and the toast carries the reason. TASK-214 follow-up: ingest
+      // + notebook meta now run BEFORE any UI mutation so page 1's own
+      // dimensions can drive the engine canvas size.
       let pdfIngestResult: PdfIngestSourceMeta | null = null;
       if (options?.mode === 'notebook' && options?.pdfSource?.file) {
         try {
@@ -616,7 +613,7 @@ export function useDocumentLifecycle({
       // legacy canvas path (options.mode absent/'canvas') is untouched —
       // Invariant 1: 1-click New Blank Note stays primary.
       let notebookMeta: NotebookDocumentMeta | null = null;
-      let finalLayers: LayerItem[] = Array.isArray(initialLayers) ? initialLayers : [];
+      let pdfLinkedSeed: PdfLinkedMeta | null = null;
       if (options?.mode === 'notebook') {
         const built = buildNotebookMetaFromOptions(options, {
           // Real ingest result is authoritative: the PdfLinked seed layer
@@ -624,21 +621,48 @@ export function useDocumentLifecycle({
           sourceId: pdfIngestResult?.id,
           sha256: pdfIngestResult?.sha256,
           pageCount: pdfIngestResult?.pageCount,
+          // TASK-214 follow-up — per-page MediaBox sizes (points) from ingest
+          // seed EVERY page with its own dimensions (auto-seed 1..pageCount).
+          pageDimensions: pdfIngestResult?.pageDimensions ?? null,
         });
         notebookMeta = built.meta;
-        if (built.pdfLinkedLayerSeed) {
-          const pdfLayer = createPdfLinkedLayer(built.pdfLinkedLayerSeed, {
-            name: `${name} — PDF`,
-          });
-          // Stack the PDF page above the paper Background and below the
-          // working layer (layers array is top-first; Background is last).
-          const insertAt = Math.max(0, finalLayers.length - 1);
-          finalLayers = [
-            ...finalLayers.slice(0, insertAt),
-            pdfLayer,
-            ...finalLayers.slice(insertAt),
-          ];
+        pdfLinkedSeed = built.pdfLinkedLayerSeed;
+        // TASK-214 follow-up — the active canvas takes page 1's own
+        // dimensions (A4 portrait PDF → 893×1263 canvas instead of the
+        // user-chosen 1920×1080 landscape); pages without PDF dims keep the
+        // user-chosen size, so blank notebooks are unchanged.
+        const page1 = notebookMeta.pages[0]?.dimensions;
+        if (page1 && Number.isFinite(page1.width) && Number.isFinite(page1.height)) {
+          newDims = {
+            width: Math.max(1, Math.round(page1.width)),
+            height: Math.max(1, Math.round(page1.height)),
+            dpi: typeof page1.dpi === 'number' && Number.isFinite(page1.dpi) ? page1.dpi : safeDpi,
+          };
         }
+      }
+
+      const { layers: initialLayers, activeLayerId: topId } = resetToNewCanvas(
+        newDims,
+        safeBackgroundColor,
+        safeColorMode,
+        defaultFreq,
+        newDocId,
+        safeCanvasTexture
+      );
+
+      let finalLayers: LayerItem[] = Array.isArray(initialLayers) ? initialLayers : [];
+      if (options?.mode === 'notebook' && pdfLinkedSeed) {
+        const pdfLayer = createPdfLinkedLayer(pdfLinkedSeed, {
+          name: `${name} — PDF`,
+        });
+        // Stack the PDF page above the paper Background and below the
+        // working layer (layers array is top-first; Background is last).
+        const insertAt = Math.max(0, finalLayers.length - 1);
+        finalLayers = [
+          ...finalLayers.slice(0, insertAt),
+          pdfLayer,
+          ...finalLayers.slice(insertAt),
+        ];
         // TASK-214 smoke-test fix: keep the layer-manager UI state identical
         // to the layers committed with the document. resetToNewCanvas seeded
         // the UI with the two raster layers only; the notebook block inserts

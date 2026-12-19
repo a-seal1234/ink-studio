@@ -131,6 +131,53 @@ describe('buildNotebookMetaFromOptions (New Canvas notebook mode)', () => {
     });
   });
 
+  it('auto-seeds ALL pages with per-page dimensions at the 1.5 seed scale', () => {
+    const { meta } = buildNotebookMetaFromOptions(
+      {
+        ...baseOptions,
+        pdfSource: { name: 'mixed.pdf', sizeBytes: 10 },
+      },
+      {
+        pageCount: 2,
+        pageDimensions: [
+          { width: 595.28, height: 841.89 }, // A4 portrait (points)
+          { width: 841.89, height: 595.28 }, // A4 landscape (points)
+        ],
+      }
+    );
+    expect(meta.pages).toHaveLength(2);
+    // 1.5× points → pixels (rounded), effective 108 dpi; A4 → 893×1263.
+    expect(meta.pages[0].dimensions).toEqual({ width: 893, height: 1263, dpi: 108 });
+    expect(meta.pages[1].dimensions).toEqual({ width: 1263, height: 893, dpi: 108 });
+    expect(meta.pages.map((p) => p.id)).toEqual(['p1', 'p2']);
+  });
+
+  it('falls back to user dimensions for pages beyond the dims array or null dims', () => {
+    const { meta: partial } = buildNotebookMetaFromOptions(
+      { ...baseOptions, pdfSource: { name: 'p.pdf', sizeBytes: 10 } },
+      { pageCount: 3, pageDimensions: [{ width: 100, height: 200 }] }
+    );
+    expect(partial.pages).toHaveLength(3);
+    expect(partial.pages[0].dimensions).toEqual({ width: 150, height: 300, dpi: 108 });
+    expect(partial.pages[1].dimensions).toEqual({ width: 1654, height: 2339, dpi: 200 });
+    expect(partial.pages[2].dimensions).toEqual({ width: 1654, height: 2339, dpi: 200 });
+
+    const { meta: nullDims } = buildNotebookMetaFromOptions(
+      { ...baseOptions, pdfSource: { name: 'p.pdf', sizeBytes: 10 } },
+      { pageCount: 2, pageDimensions: null }
+    );
+    expect(nullDims.pages).toHaveLength(2);
+    expect(nullDims.pages[0].dimensions).toEqual({ width: 1654, height: 2339, dpi: 200 });
+  });
+
+  it('defaults to a single page when pageCount is absent', () => {
+    const { meta } = buildNotebookMetaFromOptions({
+      ...baseOptions,
+      pdfSource: { name: 'p.pdf', sizeBytes: 10 },
+    });
+    expect(meta.pages).toHaveLength(1);
+  });
+
   it('appends page 2 and clamps page selection', () => {
     const { meta } = buildNotebookMetaFromOptions(baseOptions);
     const { meta: meta2, page } = appendNotebookPage(meta, {
