@@ -356,6 +356,16 @@ export interface CursorStyleParams {
   isResizeCanvasOpen?: boolean;
   tool: ToolType;
   fillMethod?: FillMethod;
+  /**
+   * TASK-214 follow-up: whether the custom brush cursor (DOM ring or engine-drawn
+   * tip) is actually active for the current tool + runtime state. `cursor: none`
+   * is only safe to apply while it is — e.g. on web with the engine running the
+   * DOM ring is hidden for native stroke tools and the engine tip only follows
+   * pen hover, so a mouse hover (`buttons: 0`) would otherwise leave the canvas
+   * with no visible cursor at all. Callers must pass the real flag; the fallback
+   * keeps the OS cursor visible so it can never vanish.
+   */
+  customCursorActive: boolean;
 }
 
 export function extractCoalescedEvents(e: React.PointerEvent<HTMLElement>): PointerEvent[] {
@@ -500,6 +510,7 @@ export function getCursorStyle({
   isResizeCanvasOpen = false,
   tool,
   fillMethod,
+  customCursorActive,
 }: CursorStyleParams): React.CSSProperties {
   if (isResizingBrush || heldModifierAction === 'brush-size') {
     return { cursor: 'ew-resize' };
@@ -526,7 +537,12 @@ export function getCursorStyle({
     return { cursor: 'text' };
   }
   if (tool === 'fill' && fillMethod === 'paint-unfilled') {
-    return { cursor: isOverCanvas && !isFirefoxBrowser() ? 'none' : 'default' };
+    // TASK-214 follow-up: hide the OS cursor only while the custom brush cursor
+    // is actually active; otherwise fall back so it can never vanish on hover.
+    if (isOverCanvas && customCursorActive && !isFirefoxBrowser()) {
+      return { cursor: 'none' };
+    }
+    return { cursor: isOverCanvas && !isFirefoxBrowser() ? 'crosshair' : 'default' };
   }
   if (
     tool === 'select-rect' ||
@@ -541,7 +557,13 @@ export function getCursorStyle({
     return { cursor: 'crosshair' };
   }
   if (tool === 'liquify' || tool === 'retouch') {
-    return { cursor: isOverCanvas && !isFirefoxBrowser() ? 'none' : 'default' };
+    if (isOverCanvas && customCursorActive && !isFirefoxBrowser()) {
+      return { cursor: 'none' };
+    }
+    // Fallback stays visible: crosshair over the canvas marks the stroke landing
+    // point while the custom cursor is inactive (TASK-214 follow-up). Firefox
+    // keeps its plain default cursor (engine presence is broken there).
+    return { cursor: isOverCanvas && !isFirefoxBrowser() ? 'crosshair' : 'default' };
   }
   if (tool === 'transform' || tool === '3d') {
     return { cursor: 'default' };
@@ -553,7 +575,15 @@ export function getCursorStyle({
     tool === 'select-pen' ||
     tool === 'select-eraser'
   ) {
-    return { cursor: isOverCanvas && !isFirefoxBrowser() ? 'none' : 'default' };
+    // TASK-214 follow-up: `cursor: none` is gated on the custom brush cursor
+    // actually being active. On web with the engine running the DOM ring is
+    // hidden for these tools and the engine tip only follows pen hover, so a
+    // mouse hover (buttons: 0) must keep a visible fallback cursor instead of
+    // vanishing. See CursorStyleParams.customCursorActive.
+    if (isOverCanvas && customCursorActive && !isFirefoxBrowser()) {
+      return { cursor: 'none' };
+    }
+    return { cursor: isOverCanvas && !isFirefoxBrowser() ? 'crosshair' : 'default' };
   }
   return { cursor: isOverCanvas ? 'crosshair' : 'default' };
 }

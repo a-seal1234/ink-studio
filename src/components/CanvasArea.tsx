@@ -171,6 +171,7 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     lastPointerPosRef,
     cursorRingRef,
     pointerStatRef,
+    cursorRingActive,
   } = useCanvasEffects({
     viewportRef,
     brushSettings,
@@ -290,6 +291,9 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
     isResizeCanvasOpen,
     tool: effectiveTool,
     fillMethod: fillSettings?.method,
+    // TASK-214 follow-up: gate `cursor: none` on the custom brush cursor actually
+    // being active so a desktop mouse hover (buttons: 0) can never lose the cursor.
+    customCursorActive: cursorRingActive,
   };
 
   // Viewport bounds for positioning floating preview

@@ -709,5 +709,9 @@ export function useCanvasEffects({
     lastPointerPosRef,
     cursorRingRef,
     pointerStatRef,
+    // TASK-214 follow-up: the custom brush cursor (DOM ring) is only active when
+    // it is not suppressed for the current tool/runtime state. CanvasArea gates
+    // `cursor: none` on this flag so the OS cursor can never vanish on hover.
+    cursorRingActive: !shouldHideCursorRing,
   };
 }
