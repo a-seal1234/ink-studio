@@ -17,6 +17,17 @@ import type { PdfRenderBackend, PdfRenderedTile, PdfRenderRequest, PdfTextSpan }
 // PDFium bitmap format constant: 4 bytes per pixel (BGRA, 8-bit each).
 const FPDFBitmap_BGRA = 4;
 // PDFium rendering flag: render annotations alongside page content.
+//
+// NOTE — these two flag values are empirically pinned against the exact
+// `@embedpdf/pdfium` build this app ships (2.15.1), NOT against the standard
+// `fpdfview.h` table (which lists FPDF_ANNOT = 1<<1 and
+// FPDF_REVERSE_BYTE_ORDER = 1<<13). Probes on 2026-12-19 (annotation
+// appearance-stream fixture + blue-fill byte-order fixture) showed that in
+// THIS build 0x01 enables annotation AP rendering and 0x10 reverses the
+// bitmap byte order (BGRA → RGBA); the standard-table values are no-ops here
+// (0x02 renders no annotations, 0x2000 does not reverse). Do not "correct"
+// these constants to the fpdfview.h values without re-running those probes —
+// it would silently drop annotations and swap the R/B channels of every tile.
 const FPDF_ANNOT = 0x01;
 // PDFium rendering flag: reverse byte order (BGRx/BGRA vs RGBx/RGBA) when supported.
 const FPDF_REVERSE_BYTE_ORDER = 0x10;
