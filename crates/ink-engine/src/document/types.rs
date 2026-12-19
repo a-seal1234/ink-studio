@@ -98,6 +98,10 @@ pub enum LayerType {
     Frame,
     Adjustment,
     Text,
+    /// Stackable reference to a page of an ingested PDF source (TASK-214 Rev. 2 §2).
+    /// Metadata-only: never allocates raster tiles (`has_tiles()` is false); the payload
+    /// lives in [`PdfLinkedMeta`] and the PDF bytes in `.noteink` `sources/`.
+    PdfLinked,
 }
 
 impl LayerType {
@@ -109,6 +113,7 @@ impl LayerType {
             "frame" => Self::Frame,
             "adjustment" => Self::Adjustment,
             "text" => Self::Text,
+            "pdf-linked" => Self::PdfLinked,
             _ => Self::Raster,
         }
     }
@@ -118,6 +123,9 @@ impl LayerType {
         matches!(self, Self::Folder | Self::FrameFolder)
     }
 
+    /// Layer types that own raster tile storage. `PdfLinked` is metadata-only and
+    /// deliberately returns `false` — no `SparseLayerGrid` tile allocation
+    /// (TASK-214 Rev. 2 §2.1).
     #[inline]
     pub fn has_tiles(self) -> bool {
         matches!(self, Self::Raster | Self::Vector | Self::Frame | Self::Text)
@@ -347,6 +355,32 @@ impl Default for ImpastoLayerLight {
     }
 }
 
+/// Metadata for a `LayerType::PdfLinked` layer (TASK-214 Rev. 2 §2.2): a stackable,
+/// metadata-only reference to one page of an ingested PDF source. The PDF bytes live in
+/// the `.noteink` archive under `sources/pdf/<sourceId>.pdf`; this struct never owns tiles.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PdfLinkedMeta {
+    /// References `sources[].id` in the `.noteink` manifest.
+    pub source_id: String,
+    /// Which PDF page this layer shows.
+    pub page_index: u32,
+    /// `None` = full page; otherwise `[x, y, w, h]` in PDF points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_rect: Option<[f32; 4]>,
+    /// `[a, b, c, d, e, f]` affine matrix (scale/rotate/translate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform: Option<[f32; 6]>,
+    /// Layer opacity (0.0–1.0).
+    #[serde(default = "default_opacity")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub blend_mode: BlendMode,
+    /// `"transparent"` = overlay only; `None`/`"opaque"` = renders the PDF page as background.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_bg: Option<String>,
+}
+
 /// Complete InkStudio layer metadata matching `LayerItem` in `src/types/editor.ts`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -465,6 +499,11 @@ pub struct LayerNodeMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_data: Option<serde_json::Value>,
 
+    // PDF-linked layer payload (TASK-214 Rev. 2 §2.2): present only on `LayerType::PdfLinked`
+    // layers; skipped entirely otherwise so existing `.ink` metadata stays clean.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_linked: Option<PdfLinkedMeta>,
+
     // Persistent 3D impasto relief lighting parameters (when layer has R16F impasto height tiles)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impasto_light: Option<ImpastoLayerLight>,
@@ -531,6 +570,7 @@ impl LayerNodeMeta {
             vector_strokes: None,
             comic_frames: None,
             text_data: None,
+            pdf_linked: None,
             impasto_light: None,
             owner_peer_id: None,
             owner_peer_name: None,
@@ -691,4 +731,60 @@ pub struct DocumentMetaSnapshot {
     pub canvas_texture: Option<CanvasTextureConfig>,
     #[serde(default)]
     pub work_time_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pdf_linked_layer_type_is_metadata_only() {
+        // TASK-214 Rev. 2 §2.1: PdfLinked never allocates raster tiles.
+        assert!(!LayerType::PdfLinked.has_tiles());
+        assert!(LayerType::Raster.has_tiles());
+        assert!(LayerType::Vector.has_tiles());
+        assert!(!LayerType::Folder.has_tiles());
+        assert_eq!(LayerType::from_str_lossy("pdf-linked"), LayerType::PdfLinked);
+    }
+
+    #[test]
+    fn pdf_linked_meta_serde_rules() {
+        // Absent on plain layers so existing `.ink` metadata stays clean.
+        let plain = LayerNodeMeta::new_raster("l1", "Plain");
+        let plain_json = serde_json::to_value(&plain).unwrap();
+        assert!(plain_json.get("pdfLinked").is_none());
+
+        let mut meta = LayerNodeMeta::new_raster("l2", "PDF Page");
+        meta.layer_type = LayerType::PdfLinked;
+        meta.pdf_linked = Some(PdfLinkedMeta {
+            source_id: "src-1".to_string(),
+            page_index: 3,
+            crop_rect: None,
+            transform: Some([1.0, 0.0, 0.0, 1.0, 12.0, 34.0]),
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            render_bg: None,
+        });
+        let json = serde_json::to_value(&meta).unwrap();
+        assert_eq!(json["type"], "pdf-linked");
+        assert_eq!(json["pdfLinked"]["sourceId"], "src-1");
+        assert_eq!(json["pdfLinked"]["pageIndex"], 3);
+        // None optionals are skipped, not nulled.
+        assert!(json["pdfLinked"].get("cropRect").is_none());
+        assert!(json["pdfLinked"].get("renderBg").is_none());
+        assert_eq!(
+            json["pdfLinked"]["transform"],
+            serde_json::json!([1.0, 0.0, 0.0, 1.0, 12.0, 34.0])
+        );
+
+        // Round-trip through JSON.
+        let back: LayerNodeMeta = serde_json::from_value(json).unwrap();
+        assert_eq!(back.layer_type, LayerType::PdfLinked);
+        assert_eq!(back.pdf_linked, meta.pdf_linked);
+
+        // Legacy metadata without the field still deserializes (`.ink` backward-compat).
+        let legacy: LayerNodeMeta = serde_json::from_value(plain_json).unwrap();
+        assert_eq!(legacy.layer_type, LayerType::Raster);
+        assert!(legacy.pdf_linked.is_none());
+    }
 }
