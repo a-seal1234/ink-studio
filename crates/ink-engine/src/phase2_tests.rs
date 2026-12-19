@@ -2,7 +2,7 @@
 
 use crate::document::{
     BlendMode, CanvasColorMode, CanvasDimensions, Document, DocumentManager, ExpressionColor,
-    LayerNodeMeta, LayerPropsPatch,
+    LayerNodeMeta, LayerPropsPatch, LayerType, PdfLinkedMeta,
 };
 use crate::io::{
     encode_cow_deltas_to_wal_payload, encode_document_checkpoint, parse_ink_document,
@@ -1167,4 +1167,99 @@ fn animation_timeline_survives_ink_save_and_crash_recovery_checkpoint() {
     );
     assert_eq!(recovered.perspective_ruler, doc.perspective_ruler);
     assert_eq!(recovered.straight_ruler, doc.straight_ruler);
+}
+
+#[test]
+fn test_pdf_linked_layer_ingests_transient_render_tiles() {
+    // TASK-214 follow-up: the web PDF pipeline ingests rendered page tiles into
+    // PdfLinked layers (via `native_engine_ingest_dirty_rect`) so the engine
+    // compositor draws the PDF underneath the ink layers. The ingest path must
+    // accept PdfLinked layers, keep opaque tiles, drop fully transparent ones,
+    // and keep `has_tiles()` false so serialization/WAL/collab never persist
+    // the tiles (they stay transient render caches; the .noteink keeps only
+    // the PdfLinked metadata + the packed source PDF).
+    let mut doc = Document::new_blank(
+        "doc-pdf-tiles",
+        "PDF Tile Test",
+        CanvasDimensions {
+            width: 512,
+            height: 512,
+            dpi: 300,
+        },
+        CanvasColorMode::Color,
+        "#ffffff",
+        60.0,
+        50,
+    );
+    let mut pdf_meta = LayerNodeMeta::new_raster("pdf-layer", "PDF Page 1");
+    pdf_meta.layer_type = LayerType::PdfLinked;
+    pdf_meta.pdf_linked = Some(PdfLinkedMeta {
+        source_id: "src-test".to_string(),
+        page_index: 0,
+        crop_rect: None,
+        transform: None,
+        opacity: 1.0,
+        blend_mode: BlendMode::Normal,
+        render_bg: Some("opaque".to_string()),
+    });
+    doc.add_layer(pdf_meta, Some(0), false, false);
+
+    // 1. Opaque tile with content -> tile allocated, pixels survive intact.
+    let mut rgba = vec![0u8; 64 * 64 * 4];
+    for px in rgba.chunks_exact_mut(4) {
+        px.copy_from_slice(&[0, 0, 255, 255]);
+    }
+    doc.ingest_dirty_rect(
+        "pdf-layer",
+        RectI32::new(0, 0, 64, 64),
+        &rgba,
+        false,
+        false,
+        "raster",
+        "PDF Page",
+        None,
+        None,
+        None,
+    )
+    .expect("ingest into PdfLinked layer failed");
+
+    let node = doc.layer("pdf-layer").expect("pdf layer missing");
+    assert_eq!(
+        node.grid.tiles.len(),
+        1,
+        "opaque PDF render tile must be allocated on the PdfLinked layer"
+    );
+    let px = node
+        .grid
+        .read_rgba8_rect(RectI32::new(32, 32, 1, 1), false, None)
+        .expect("read pdf tile pixel failed");
+    assert_eq!(px, [0, 0, 255, 255], "PDF tile pixels must survive ingest");
+
+    // 2. Fully transparent rect in a different tile region -> dropped (no waste).
+    let transparent = vec![0u8; 64 * 64 * 4];
+    doc.ingest_dirty_rect(
+        "pdf-layer",
+        RectI32::new(256, 256, 64, 64),
+        &transparent,
+        false,
+        false,
+        "raster",
+        "PDF Page",
+        None,
+        None,
+        None,
+    )
+    .expect("transparent ingest failed");
+    let node = doc.layer("pdf-layer").expect("pdf layer missing");
+    assert_eq!(
+        node.grid.tiles.len(),
+        1,
+        "fully transparent PDF tile must be dropped instead of allocated"
+    );
+
+    // 3. PdfLinked stays metadata-only for serialization/WAL/collab gating.
+    assert!(
+        !LayerType::PdfLinked.has_tiles(),
+        "PdfLinked must keep has_tiles() == false so tiles stay transient"
+    );
 }
