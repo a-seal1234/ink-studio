@@ -6,6 +6,8 @@ import { PenPathOverlay } from '../PenPathOverlay';
 import { QuickShapeOverlay } from '../QuickShapeOverlay';
 import { CanvasResizeOverlay } from '../CanvasResizeOverlay';
 import { RemotePeerCursorsOverlay } from './RemotePeerCursorsOverlay';
+import { PdfTextLayerOverlay, isPdfTextLayerPointerEnabled } from '../PdfTextLayerOverlay';
+import { hasPdfLinkedLayers } from '../../types/editor';
 import { CanvasAreaProps, formatArtboardTransform } from './types';
 
 const LazyTransformOverlay = React.lazy(() =>
@@ -26,6 +28,8 @@ export interface CanvasArtboardOverlaysProps {
   liveRotation: number;
   liveFlipX: boolean;
   liveFlipY: boolean;
+  docId?: string | null;
+  pdfPageSizes?: Readonly<Record<string, { widthPt: number; heightPt: number }>>;
 }
 
 export const CanvasArtboardOverlays: React.FC<CanvasArtboardOverlaysProps> = ({
@@ -36,6 +40,8 @@ export const CanvasArtboardOverlays: React.FC<CanvasArtboardOverlaysProps> = ({
   liveRotation,
   liveFlipX,
   liveFlipY,
+  docId = null,
+  pdfPageSizes,
 }) => {
   const {
     dimensions,
@@ -119,6 +125,21 @@ export const CanvasArtboardOverlays: React.FC<CanvasArtboardOverlaysProps> = ({
         backgroundImage: 'none',
       }}
     >
+      {/* TASK-214 — Transparent Selectable PDF Text Layer (lazy, pointer-events gated by tool) */}
+      {hasPdfLinkedLayers(canvasProps.layers) && (
+        <PdfTextLayerOverlay
+          docId={docId}
+          layers={canvasProps.layers}
+          dimensions={dimensions}
+          textSelectEnabled={isPdfTextLayerPointerEnabled(
+            Boolean(canvasProps.pdfTextSelectMode),
+            tool
+          )}
+          isLayerEffectivelyVisible={canvasProps.isLayerEffectivelyVisible}
+          pageSizes={pdfPageSizes}
+        />
+      )}
+
       {/* Zero-Rerender Remote Peer Ghost Cursors (GPU-composited translate3d + rAF smoothing) */}
       <RemotePeerCursorsOverlay
         peers={peers}

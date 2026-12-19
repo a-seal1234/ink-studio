@@ -18,6 +18,7 @@
     "build:web": "npm run build:wasm:web && INK_WEB_TARGET=1 vite build"
   },
   "dependencies": {
+    "@embedpdf/pdfium": "^2.15.1",
     "@tailwindcss/vite": "^4.3.3",
     "@tauri-apps/api": "^2.13.0",
     "@tauri-apps/plugin-opener": "^2.7.3",

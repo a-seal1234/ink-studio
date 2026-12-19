@@ -1,0 +1,263 @@
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it } from 'vitest';
+import {
+  computePdfPageFitBox,
+  formatPdfLayerCssTransform,
+  mapTextSpanToOverlayRect,
+  quantizeZoomTier,
+} from '../../services/pdf';
+import {
+  PdfLinkedOverlay,
+  mapBlendModeToCss,
+  partitionPdfLinkedLayersByInkOrder,
+} from '../PdfLinkedOverlay';
+import {
+  PdfTextLayerOverlay,
+  isPdfTextLayerPointerEnabled,
+} from '../PdfTextLayerOverlay';
+import type { LayerItem } from '../../types/editor';
+
+function makeRasterLayer(id: string, visible = true): LayerItem {
+  return {
+    id,
+    name: id,
+    type: 'raster',
+    visible,
+    opacity: 1,
+    blendMode: 'normal',
+    locked: false,
+    parentId: null,
+  };
+}
+
+function makePdfLayer(
+  id: string,
+  overrides: Partial<NonNullable<LayerItem['pdfLinked']>> = {},
+  layerOverrides: Partial<LayerItem> = {}
+): LayerItem {
+  return {
+    id,
+    name: id,
+    type: 'pdf-linked',
+    visible: true,
+    opacity: 1,
+    blendMode: 'normal',
+    locked: false,
+    parentId: null,
+    pdfLinked: {
+      sourceId: 'src-1',
+      pageIndex: 0,
+      cropRect: null,
+      transform: null,
+      opacity: 1,
+      blendMode: 'normal',
+      renderBg: 'opaque',
+      ...overrides,
+    },
+    ...layerOverrides,
+  };
+}
+
+describe('PdfLinked coordinate & crop transform mapping', () => {
+  it('quantizes continuous zoom values into stable discrete tiers', () => {
+    expect(quantizeZoomTier(0.2)).toBe(0.25);
+    expect(quantizeZoomTier(1.0)).toBe(1);
+    expect(quantizeZoomTier(1.04)).toBe(1);
+    expect(quantizeZoomTier(1.2)).toBe(1.5);
+    expect(quantizeZoomTier(10)).toBe(4);
+  });
+
+  it('fits a cropped PDF rect cleanly inside document dimensions', () => {
+    const fit = computePdfPageFitBox([50, 100, 300, 400], 600, 800, 600, 800);
+    expect(fit.crop).toEqual([50, 100, 300, 400]);
+    expect(fit.left).toBe(0);
+    expect(fit.top).toBe(0);
+    expect(fit.width).toBe(600);
+    expect(fit.height).toBe(800);
+  });
+
+  it('maps text spans accurately with cropRect translation/scaling and drops out-of-crop spans', () => {
+    // Cropped to [100, 200, 200, 100] scaled into a 400x200 container (2x scale)
+    const inside = mapTextSpanToOverlayRect(
+      { text: 'Hello', rect: [110, 220, 50, 20], pageIndex: 0 },
+      [100, 200, 200, 100],
+      600,
+      800,
+      400,
+      200
+    );
+    expect(inside).toEqual({
+      left: 20,
+      top: 40,
+      width: 100,
+      height: 40,
+      fontSize: 34,
+      text: 'Hello',
+      pageIndex: 0,
+    });
+
+    const outside = mapTextSpanToOverlayRect(
+      { text: 'Hidden', rect: [10, 10, 40, 12], pageIndex: 0 },
+      [100, 200, 200, 100],
+      600,
+      800,
+      400,
+      200
+    );
+    expect(outside).toBeNull();
+  });
+
+  it('formats affine transforms to CSS matrix()', () => {
+    expect(formatPdfLayerCssTransform(null)).toBe('none');
+    expect(formatPdfLayerCssTransform([1, 0, 0, 1, 24, 36])).toBe('matrix(1, 0, 0, 1, 24, 36)');
+  });
+});
+
+describe('PdfLinkedOverlay & layer ordering', () => {
+  it('renders null when document has no PdfLinked layers (Invariant 1)', () => {
+    const html = renderToStaticMarkup(
+      <PdfLinkedOverlay
+        docId="doc-1"
+        layers={[makeRasterLayer('ink-1')]}
+        dimensions={{ width: 800, height: 600 }}
+        pan={{ x: 0, y: 0 }}
+        zoom={1}
+        rotation={0}
+        flipX={false}
+        flipY={false}
+      />
+    );
+    expect(html).toBe('');
+  });
+
+  it('partitions PdfLinked layers into underlay and overlay relative to ink order', () => {
+    const layers = [
+      makePdfLayer('pdf-bg'),
+      makeRasterLayer('ink-main'),
+      makePdfLayer('pdf-top'),
+    ];
+    const { underlay, overlay } = partitionPdfLinkedLayersByInkOrder(layers);
+    expect(underlay.map((l) => l.id)).toEqual(['pdf-bg']);
+    expect(overlay.map((l) => l.id)).toEqual(['pdf-top']);
+  });
+
+  it('maps blend modes safely to CSS mix-blend-mode', () => {
+    expect(mapBlendModeToCss('multiply')).toBe('multiply');
+    expect(mapBlendModeToCss('screen')).toBe('screen');
+    expect(mapBlendModeToCss(undefined)).toBe('normal');
+  });
+
+  it('respects opacity, blendMode, renderBg, and transform on PdfLinked markup', () => {
+    const html = renderToStaticMarkup(
+      <PdfLinkedOverlay
+        docId="doc-1"
+        layers={[
+          makePdfLayer('pdf-bg', {
+            renderBg: 'transparent',
+            opacity: 0.5,
+            blendMode: 'multiply',
+            transform: [1, 0, 0, 1, 12, 24],
+          }),
+        ]}
+        dimensions={{ width: 600, height: 800 }}
+        pan={{ x: 0, y: 0 }}
+        zoom={1}
+        rotation={0}
+        flipX={false}
+        flipY={false}
+      />
+    );
+    expect(html).toContain('data-pdf-render-bg="transparent"');
+    expect(html).toContain('mix-blend-mode:multiply');
+    expect(html).toContain('opacity:0.5');
+    expect(html).toContain('matrix(1, 0, 0, 1, 12, 24)');
+    expect(html).toContain('background-color:transparent');
+  });
+});
+
+describe('Transparent Text Layer pointer-events gating', () => {
+  it('disables pointer-events for drawing tools and enables only in text-select mode', () => {
+    const drawingTools = [
+      'brush',
+      'decoration',
+      'eraser',
+      'retouch',
+      'liquify',
+      'fill',
+      'gradient',
+      'shape',
+      'pen',
+    ];
+    for (const tool of drawingTools) {
+      expect(isPdfTextLayerPointerEnabled(false, tool)).toBe(false);
+      // Even if flag was accidentally left true, active drawing tools still block interference.
+      expect(isPdfTextLayerPointerEnabled(true, tool)).toBe(false);
+    }
+    expect(isPdfTextLayerPointerEnabled(true)).toBe(true);
+    expect(isPdfTextLayerPointerEnabled(true, 'object')).toBe(true);
+    expect(isPdfTextLayerPointerEnabled(false, 'text-select')).toBe(true);
+  });
+
+  it('renders null when document has no PdfLinked layers (Invariant 1)', () => {
+    const html = renderToStaticMarkup(
+      <PdfTextLayerOverlay
+        docId="doc-1"
+        layers={[makeRasterLayer('ink-1')]}
+        dimensions={{ width: 600, height: 800 }}
+        textSelectEnabled={true}
+      />
+    );
+    expect(html).toBe('');
+  });
+
+  it('renders transparent aligned spans with pointer-events none vs auto', () => {
+    const layers = [
+      makePdfLayer('pdf-1', {
+        sourceId: 'src-1',
+        pageIndex: 0,
+        cropRect: [100, 100, 300, 400],
+        transform: [1, 0, 0, 1, 10, 20],
+      }),
+    ];
+    const spans = {
+      'src-1:0': [
+        { text: 'Selectable PDF text', rect: [130, 150, 120, 20] as [number, number, number, number], pageIndex: 0 },
+        { text: 'Outside crop', rect: [0, 0, 50, 20] as [number, number, number, number], pageIndex: 0 },
+      ],
+    };
+    const pageSizes = {
+      'src-1:0': { widthPt: 600, heightPt: 800 },
+    };
+
+    const drawingHtml = renderToStaticMarkup(
+      <PdfTextLayerOverlay
+        docId="doc-1"
+        layers={layers}
+        dimensions={{ width: 600, height: 800 }}
+        textSelectEnabled={false}
+        pageSizes={pageSizes}
+        initialSpans={spans}
+      />
+    );
+    expect(drawingHtml).toContain('data-pointer-events="none"');
+    expect(drawingHtml).toContain('pointer-events:none');
+    expect(drawingHtml).toContain('Selectable PDF text');
+    expect(drawingHtml).not.toContain('Outside crop');
+
+    const selectHtml = renderToStaticMarkup(
+      <PdfTextLayerOverlay
+        docId="doc-1"
+        layers={layers}
+        dimensions={{ width: 600, height: 800 }}
+        textSelectEnabled={true}
+        pageSizes={pageSizes}
+        initialSpans={spans}
+      />
+    );
+    expect(selectHtml).toContain('data-pointer-events="auto"');
+    expect(selectHtml).toContain('pointer-events:auto');
+    expect(selectHtml).toContain('user-select:text');
+    expect(selectHtml).toContain('color:transparent');
+    expect(selectHtml).toContain('matrix(1, 0, 0, 1, 10, 20)');
+  });
+});

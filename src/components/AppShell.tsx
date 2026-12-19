@@ -188,6 +188,8 @@ interface CanvasAreaContainerProps {
   onPointerEnter: () => void;
   onPointerLeave: () => void;
   layers: LayerItem[];
+  /** TASK-214 — enables pointer-events on the transparent PDF text selection layer. */
+  pdfTextSelectMode?: boolean;
   activeLayerId: string;
   getEffectiveOpacity: (layer: LayerItem) => number;
   isLayerEffectivelyVisible: (layer: LayerItem) => boolean;
@@ -366,6 +368,7 @@ const CanvasAreaContainer: React.FC<CanvasAreaContainerProps> = React.memo((prop
       onPointerEnter={props.onPointerEnter}
       onPointerLeave={props.onPointerLeave}
       layers={props.layers}
+      pdfTextSelectMode={props.pdfTextSelectMode}
       activeLayerId={props.activeLayerId}
       colorMode={colorMode}
       getEffectiveOpacity={props.getEffectiveOpacity}
@@ -934,6 +937,9 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
     }>({ open: false, trigger: null });
     // Documents where the user chose "Keep .ink" — never nag twice (§1.2).
     const noteinkUpgradeDismissedRef = useRef<Set<string>>(new Set());
+    // TASK-214 — PDF text selection mode: toggles pointer-events on the
+    // transparent text layer (drawing tools always win via isPdfTextLayerPointerEnabled).
+    const [pdfTextSelectMode, setPdfTextSelectMode] = useState(false);
 
     const handleUpdatePdfLinkedLayer = useCallback(
       (layerId: string, patch: Partial<PdfLinkedMeta>) => {
@@ -1584,6 +1590,7 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
               >
                 <CanvasAreaContainer
                   {...canvasProps}
+                  pdfTextSelectMode={pdfTextSelectMode}
                   commandHandlers={commandHandlers}
                   onResetZoom={resetZoomAndCenter}
                   isExternalFileDropActive={
@@ -1604,6 +1611,32 @@ export const AppShell: React.FC<AppShellProps> = React.memo(
                     </React.Suspense>
                   )}
               </div>
+
+              {/* TASK-214 — PDF text selection toggle (notebook chrome).
+                  Visible only when the document has PdfLinked layers; switches
+                  the transparent text layer between drawing (pointer-events:
+                  none) and text selection (pointer-events: auto). */}
+              {hasOpenDocument && hasPdfLinkedLayers(layers) && (
+                <div
+                  data-testid="pdf-text-select-toggle"
+                  className="flex items-center gap-1.5 px-2 py-1 bg-ui-header border-t border-ui-subtle shrink-0"
+                >
+                  <button
+                    type="button"
+                    data-testid="pdf-text-select-mode-button"
+                    aria-pressed={pdfTextSelectMode}
+                    onClick={() => setPdfTextSelectMode((v) => !v)}
+                    title={pdfTextSelectMode ? t('Disable PDF text selection') : t('Enable PDF text selection')}
+                    className={`px-2 py-0.5 rounded-ui-xs text-[10px] font-ui-mono transition-colors cursor-pointer border ${
+                      pdfTextSelectMode
+                        ? 'bg-ui-accent-subtle border-ui-accent text-ui-primary'
+                        : 'bg-ui-input border-ui-subtle text-ui-muted hover:text-ui-primary'
+                    }`}
+                  >
+                    {pdfTextSelectMode ? t('Text Select: ON') : t('Text Select: OFF')}
+                  </button>
+                </div>
+              )}
 
               {/* TASK-214 — notebook page navigation / thumbnail chrome.
                   Visible only when the document is a notebook or has >1 page

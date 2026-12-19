@@ -78,6 +78,8 @@ export interface CanvasAreaProps {
   peers?: import('../../types/multiplayer').CollabPeer[];
   peerCursorStore?: import('../../utils/peerCursorStore').PeerCursorStore;
   activePings?: Array<{ id: string; x: number; y: number; color: string; name: string }>;
+  /** TASK-214 — enables pointer-events on the transparent PDF text selection layer. */
+  pdfTextSelectMode?: boolean;
   tool?: ToolType;
   selection?: CanvasSelection | null;
   onDeselect?: () => void;

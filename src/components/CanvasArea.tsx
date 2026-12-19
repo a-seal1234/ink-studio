@@ -1,7 +1,9 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useCallback } from 'react';
 import { useDocumentStore, useUiStore, useWorkspaceStore } from '../stores';
+import { hasPdfLinkedLayers } from '../types/editor';
 import { FloatingBrushPill } from './FloatingBrushPill';
 import { CanvasResizeMarqueeBackdrop } from './CanvasResizeOverlay';
+import { PdfLinkedOverlay } from './PdfLinkedOverlay';
 import {
   CanvasAreaProps,
   extractCoalescedEvents,
@@ -71,7 +73,25 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
 
   const isResizeCanvasOpen = useUiStore((s) => s.isResizeCanvasModalOpen);
   const activeEditTarget = useDocumentStore((s) => s.activeEditTarget);
+  const activeDocumentId = useDocumentStore((s) => s.activeDocumentId);
   const palettesHidden = useWorkspaceStore((s) => s.palettesHidden);
+  const hasPdfLayers = hasPdfLinkedLayers(layers);
+  const [pdfPageSizes, setPdfPageSizes] = useState<
+    Record<string, { widthPt: number; heightPt: number }>
+  >({});
+  const handlePdfPageSizeResolved = useCallback(
+    (sourceId: string, pageIndex: number, size: { widthPt: number; heightPt: number }) => {
+      const key = `${sourceId}:${pageIndex}`;
+      setPdfPageSizes((prev) => {
+        const cur = prev[key];
+        if (cur && cur.widthPt === size.widthPt && cur.heightPt === size.heightPt) {
+          return prev;
+        }
+        return { ...prev, [key]: size };
+      });
+    },
+    []
+  );
 
   const activeLayer = Array.isArray(layers)
     ? layers.find((l) => l.id === activeLayerId)
@@ -344,6 +364,40 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
           zoom={zoom}
         />
       )}
+      {/* TASK-214 — PdfLinked underlay (below ink layers) & overlay (above ink layers) */}
+      {hasPdfLayers && (
+        <PdfLinkedOverlay
+          docId={activeDocumentId}
+          layers={layers}
+          dimensions={dimensions}
+          pan={livePan}
+          zoom={liveZoom}
+          rotation={liveRotation}
+          flipX={liveFlipX}
+          flipY={liveFlipY}
+          isLayerEffectivelyVisible={props.isLayerEffectivelyVisible}
+          getEffectiveOpacity={props.getEffectiveOpacity}
+          placement="underlay"
+          onPageSizeResolved={handlePdfPageSizeResolved}
+        />
+      )}
+      {hasPdfLayers && (
+        <PdfLinkedOverlay
+          docId={activeDocumentId}
+          layers={layers}
+          dimensions={dimensions}
+          pan={livePan}
+          zoom={liveZoom}
+          rotation={liveRotation}
+          flipX={liveFlipX}
+          flipY={liveFlipY}
+          isLayerEffectivelyVisible={props.isLayerEffectivelyVisible}
+          getEffectiveOpacity={props.getEffectiveOpacity}
+          placement="overlay"
+          onPageSizeResolved={handlePdfPageSizeResolved}
+        />
+      )}
+
       {/* Full-Viewport Transparent Interaction Surface (CSP-style: allows starting & dragging strokes,
           manga bleed frames, selections, shapes, and gradients freely across & outside canvas edges) */}
       <div
@@ -398,6 +452,8 @@ export const CanvasArea: React.FC<CanvasAreaProps> = React.memo((props) => {
         liveRotation={liveRotation}
         liveFlipX={liveFlipX}
         liveFlipY={liveFlipY}
+        docId={activeDocumentId}
+        pdfPageSizes={pdfPageSizes}
       />
 
       {/* SVG 1-bit Discrete Binary Threshold Filter for Manga WYSIWYG */}
