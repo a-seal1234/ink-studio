@@ -590,10 +590,15 @@ class RecoveryService {
               }
             : null;
           if (safeManifest) {
-            await webDocumentStorage.saveDocument(sessionId, {
-              manifest: safeManifest,
-              title: safeManifest.documentName,
-            });
+            await webDocumentStorage.saveDocument(
+              sessionId,
+              {
+                manifest: safeManifest,
+                title: safeManifest.documentName,
+              },
+              // TASK-214 §4.2 — recovery-side saves never bundle PDF sources.
+              { includeSources: false }
+            );
           }
         }
         if (this.currentSessionId === sessionId) {
@@ -929,7 +934,11 @@ class RecoveryService {
         strokes: strokesByLayer,
         inkBytes,
       },
-      { truncateWal: true }
+      // TASK-214 (DESIGN.md §4.2) — recovery checkpoints NEVER re-pack
+      // embedded PDFs: `includeSources: false` keeps the stored
+      // sources/pdf/* (and legacy source.pdf) files untouched across every
+      // checkpoint, so a large PDF is written once at ingest, not per save.
+      { truncateWal: true, includeSources: false }
     );
   }
 

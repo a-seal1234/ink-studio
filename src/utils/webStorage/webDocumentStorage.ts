@@ -17,6 +17,7 @@ import {
   LoadedWebDocument,
   OPFS_DOC_META_FILE,
   OPFS_PDF_FILE,
+  OPFS_PDF_SOURCES_DIR,
   OPFS_STROKES_FILE,
   OPFS_THUMBNAIL_FILE,
   OPFS_TILES_DIR,
@@ -30,6 +31,8 @@ import {
   WebStorageLockConflictError,
   WEB_STORAGE_SCHEMA_VERSION,
   parseManifestSeq,
+  parsePdfSourceId,
+  pdfSourceRelPath,
   sanitizeRelPath,
   sanitizeStorageKey,
   snapshotFileName,
@@ -59,6 +62,14 @@ export interface WebDocumentStorageDeps {
 export interface SaveDocumentOptions {
   /** Compact the WAL after the checkpoint (default false — explicit compaction). */
   truncateWal?: boolean;
+  /**
+   * TASK-214 (DESIGN.md §4.2) — whether PDF source bytes ride along with this
+   * save. Default `true` (explicit user saves pack `payload.pdf` /
+   * `payload.pdfSources`). Recovery checkpoints pass `false`: embedded PDFs
+   * live OUTSIDE snapshots/WAL and must never be re-packed on every
+   * checkpoint — the stored `sources/pdf/*` files simply stay untouched.
+   */
+  includeSources?: boolean;
 }
 
 function toBytes(value: unknown): Uint8Array {
@@ -199,9 +210,11 @@ export class WebDocumentStorage {
   // ---- document save / load ----
 
   /**
-   * Persist a document bundle: side data first (strokes/tiles/pdf/thumbnail),
-   * then the atomic checkpoint (manifest file + pointer swap), then the
-   * catalog index entry. Also fires the one-time persistence request.
+   * Persist a document bundle: side data first (strokes/tiles/PDF sources/
+   * thumbnail), then the atomic checkpoint (manifest file + pointer swap),
+   * then the catalog index entry. Also fires the one-time persistence
+   * request. PDF source bytes are skipped when `opts.includeSources === false`
+   * (TASK-214 recovery checkpoints).
    */
   async saveDocument(
     docId: string,
@@ -238,8 +251,18 @@ export class WebDocumentStorage {
         await client.writeFile(key, normalizeTileRelPath(tileKey), bytes);
       }
     }
-    if (payload.pdf) {
+    // TASK-214 (DESIGN.md §4.2) — PDF source bytes ride explicit saves only.
+    // Recovery checkpoints pass `includeSources: false` so large embedded
+    // PDFs are never re-packed per checkpoint; the stored sources/pdf/* files
+    // (and the legacy source.pdf) simply stay untouched across checkpoints.
+    const includeSources = opts.includeSources !== false;
+    if (includeSources && payload.pdf) {
       await client.writeFile(key, OPFS_PDF_FILE, payload.pdf);
+    }
+    if (includeSources && payload.pdfSources) {
+      for (const [sourceId, bytes] of Object.entries(payload.pdfSources)) {
+        await client.writeFile(key, pdfSourceRelPath(sourceId), bytes);
+      }
     }
     if (payload.thumbnail) {
       await client.writeFile(key, OPFS_THUMBNAIL_FILE, payload.thumbnail);
@@ -328,7 +351,20 @@ export class WebDocumentStorage {
       if (bytes) tiles[rel] = bytes;
     }
 
-    const pdfSize = await client.fileSize(key, OPFS_PDF_FILE);
+    // TASK-214 — multi-source PDFs: `sources/pdf/<sourceId>.pdf` → size map.
+    // The bytes are deliberately NOT loaded here: source PDFs stay byte-range
+    // readable via readPdfRange(docId, …, sourceId) (DESIGN.md §4.5), so a
+    // load never materializes large embedded PDFs in RAM.
+    const pdfSources: Record<string, number> = {};
+    const pdfSourcesPrefix = `${OPFS_PDF_SOURCES_DIR}/`;
+    for (const rel of files) {
+      if (!rel.startsWith(pdfSourcesPrefix)) continue;
+      const sourceId = parsePdfSourceId(rel);
+      if (!sourceId) continue;
+      const size = await client.fileSize(key, rel);
+      if (size !== null && size > 0) pdfSources[sourceId] = size;
+    }
+    const legacyPdfSize = await client.fileSize(key, OPFS_PDF_FILE);
     let walFrameCount = 0;
     let walCorruptedTail = false;
     const walBytes = await client.readFile(key, OPFS_WAL_FILE);
@@ -371,8 +407,9 @@ export class WebDocumentStorage {
       tiles,
       inkBytes,
       snapshotFile,
-      hasPdf: pdfSize !== null && pdfSize > 0,
-      pdfSize: pdfSize ?? 0,
+      hasPdf: legacyPdfSize !== null && legacyPdfSize > 0,
+      pdfSize: legacyPdfSize ?? 0,
+      pdfSources,
       walFrameCount,
       walCorruptedTail,
     };
@@ -423,27 +460,105 @@ export class WebDocumentStorage {
     await this.deps.client.closeDoc(sanitizeStorageKey(docId));
   }
 
-  // ---- source.pdf byte-range access ----
+  // ---- PDF byte-range access (legacy source.pdf + TASK-214 multi-source) ----
 
+  /**
+   * Byte-range read of a stored PDF. Without `sourceId` this targets the
+   * LEGACY `source.pdf`; with a `sourceId` it targets
+   * `sources/pdf/<sourceId>.pdf` (TASK-214). The underlying worker read keeps
+   * the TASK-210 degraded-read fallback: when another tab holds the document
+   * write lock, the range is materialized via async `File.slice()` instead of
+   * crashing on a second sync-access-handle opener.
+   */
   async readPdfRange(
     docId: string,
     offset: number,
-    length: number
+    length: number,
+    sourceId?: string
   ): Promise<Uint8Array | null> {
     return this.deps.client.readRange(
       sanitizeStorageKey(docId),
-      OPFS_PDF_FILE,
+      sourceId ? pdfSourceRelPath(sourceId) : OPFS_PDF_FILE,
       offset,
       length
     );
   }
 
-  async writePdf(docId: string, bytes: Uint8Array): Promise<void> {
-    await this.deps.client.writeFile(sanitizeStorageKey(docId), OPFS_PDF_FILE, bytes);
+  /**
+   * Whole-file PDF write. Without `sourceId` this targets the LEGACY
+   * `source.pdf`; with a `sourceId` it targets `sources/pdf/<sourceId>.pdf`.
+   * Large files should prefer the chunked ingest path (`appendPdfSource`
+   * per `File.slice()` chunk, see services/pdfIngest.ts) over materializing
+   * the whole PDF in RAM.
+   */
+  async writePdf(docId: string, bytes: Uint8Array, sourceId?: string): Promise<void> {
+    await this.deps.client.writeFile(
+      sanitizeStorageKey(docId),
+      sourceId ? pdfSourceRelPath(sourceId) : OPFS_PDF_FILE,
+      bytes
+    );
   }
 
-  async getPdfSize(docId: string): Promise<number | null> {
-    return this.deps.client.fileSize(sanitizeStorageKey(docId), OPFS_PDF_FILE);
+  /** PDF byte size. Without `sourceId`: LEGACY `source.pdf`; else per-source. */
+  async getPdfSize(docId: string, sourceId?: string): Promise<number | null> {
+    return this.deps.client.fileSize(
+      sanitizeStorageKey(docId),
+      sourceId ? pdfSourceRelPath(sourceId) : OPFS_PDF_FILE
+    );
+  }
+
+  /**
+   * TASK-214 — append one chunk of a multi-source PDF at EOF (chunked
+   * `File.slice` ingest, TASK-210 pattern). Creates the file when absent;
+   * requires the document write lock (surfaces WebStorageLockConflictError
+   * like every other write path). `flush` defaults to true so a crash mid-
+   * ingest leaves the chunks written so far durable.
+   */
+  async appendPdfSource(
+    docId: string,
+    sourceId: string,
+    chunk: Uint8Array,
+    flush = true
+  ): Promise<number> {
+    return this.deps.client.appendBytes(
+      sanitizeStorageKey(docId),
+      pdfSourceRelPath(sourceId),
+      chunk,
+      flush
+    );
+  }
+
+  /**
+   * TASK-214 — truncate a multi-source PDF back to zero bytes (fresh-ingest
+   * reset). No-op when the source file does not exist yet. Requires the
+   * document write lock.
+   */
+  async truncatePdfSource(docId: string, sourceId: string): Promise<void> {
+    await this.deps.client.truncateFile(
+      sanitizeStorageKey(docId),
+      pdfSourceRelPath(sourceId),
+      0
+    );
+  }
+
+  /**
+   * TASK-214 — list the stored multi-source PDFs of a document:
+   * sourceId → byte size (async read path; works without the write lock).
+   * The legacy `source.pdf` is NOT included — check `hasPdf`/`getPdfSize`.
+   */
+  async listPdfSources(docId: string): Promise<Record<string, number>> {
+    const key = sanitizeStorageKey(docId);
+    const files = await this.deps.client.listFiles(key);
+    const out: Record<string, number> = {};
+    const prefix = `${OPFS_PDF_SOURCES_DIR}/`;
+    for (const rel of files) {
+      if (!rel.startsWith(prefix)) continue;
+      const sourceId = parsePdfSourceId(rel);
+      if (!sourceId) continue;
+      const size = await this.deps.client.fileSize(key, rel);
+      if (size !== null && size > 0) out[sourceId] = size;
+    }
+    return out;
   }
 
   // ---- recovery WAL (existing INKW framing; explicit flush per append) ----

@@ -230,6 +230,8 @@ describe('Web startup session restore (existing native flow) + ink-wasm preload'
       snapshotFile: 'snapshot-000001.ink',
       hasPdf: false,
       pdfSize: 0,
+      // TASK-214 — multi-source PDF map (empty for this legacy fixture).
+      pdfSources: {},
       walFrameCount: 0,
       walCorruptedTail: false,
     });
